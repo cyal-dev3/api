@@ -1,0 +1,69 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: dev3-api
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOST=0.0.0.0
+      - COBALT_URL=http://cobalt:9000
+      - YTDLP_PATH=/usr/local/bin/yt-dlp
+      - COOKIES_PATH=/app/cookies/cookies.txt
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - ./cookies:/app/cookies:ro
+    depends_on:
+      - cobalt
+      - redis
+    restart: unless-stopped
+    networks:
+      - downloader-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  cobalt:
+    image: ghcr.io/imputnet/cobalt:latest
+    container_name: dev3-cobalt
+    ports:
+      - "9000:9000"
+    environment:
+      - API_PORT=9000
+      - API_URL=http://cobalt:9000
+    restart: unless-stopped
+    networks:
+      - downloader-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis:
+    image: redis:alpine
+    container_name: dev3-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+    networks:
+      - downloader-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+networks:
+  downloader-network:
+    driver: bridge
+
+volumes:
+  redis-data:
