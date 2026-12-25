@@ -80,14 +80,24 @@ test('classifies failures and keeps warnings out of the message', async () => {
   });
 });
 
-test('only loads extractors whose hosts are fixed', async () => {
+test('only accepts and loads the main platforms', async (t) => {
   await engine.download(watch('ok'));
   const extractors = (option('--ies') ?? '').split(',');
-  for (const name of ['default', 'all', '.*', 'generic', 'mediasite', 'bluesky', 'seznamzpravy']) {
+  for (const name of ['default', 'all', '.*', 'generic', 'bluesky', 'vimeo', 'facebook']) {
     assert.ok(!extractors.some((pattern) => new RegExp(`^(${pattern})$`).test(name)), name);
   }
   assert.ok(extractors.includes('-twitter:shortener'));
   assert.equal(lastRun().args.at(-2), '--');
+
+  // Neither directly nor through a short link.
+  const runs = readFileSync(log, 'utf8');
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.redirect('http://169.254.169.254/latest/')
+  );
+  for (const url of ['https://vimeo.com/1?v=ok', 'http://127.0.0.1/?v=ok', 'https://t.co/x']) {
+    await assert.rejects(engine.download(watch('ok', { url })), { code: ErrorCode.INVALID_URL });
+  }
+  assert.equal(readFileSync(log, 'utf8'), runs);
 });
 
 test('asks for a single file and stops at the first item of a list', async () => {

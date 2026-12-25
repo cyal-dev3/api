@@ -11,7 +11,7 @@ const URL_OK = 'https://www.youtube.com/watch?v=1';
 function serverWith(download: DownloadEngine['download'], available = true, apiKey = '') {
   const engine = {
     name: 'fake',
-    supportedPlatforms: [],
+    supportedPlatforms: ['youtube' as const, 'twitter' as const],
     download,
     isAvailable: async () => available,
   };

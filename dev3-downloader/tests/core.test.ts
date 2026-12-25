@@ -5,7 +5,7 @@ import { Availability } from '../src/core/availability.js';
 import { DownloaderError, ErrorCode, mostSpecificError } from '../src/core/errors.js';
 import { Limiter } from '../src/core/limiter.js';
 import { Orchestrator } from '../src/core/orchestrator.js';
-import type { DownloadEngine, DownloadRequest } from '../src/types/index.js';
+import type { DownloadEngine, DownloadRequest, Platform } from '../src/types/index.js';
 
 const request: DownloadRequest = {
   url: 'https://www.youtube.com/watch?v=1',
@@ -13,8 +13,15 @@ const request: DownloadRequest = {
   audioOnly: false,
 };
 
-function engine(name: string, download: DownloadEngine['download'], available = true) {
-  return { name, supportedPlatforms: [], download, isAvailable: async () => available };
+const MAIN: Platform[] = ['instagram', 'tiktok', 'youtube', 'twitter'];
+
+function engine(
+  name: string,
+  download: DownloadEngine['download'],
+  available = true,
+  supportedPlatforms = MAIN
+) {
+  return { name, supportedPlatforms, download, isAvailable: async () => available };
 }
 
 const ok = async () => ({ url: 'https://cdn/v', type: 'video' as const, filename: 'v.mp4' });
@@ -147,6 +154,17 @@ test('a photo that Cobalt could not try is not reported as missing', async () =>
   assert.equal(await run(photo, DOWNLOAD_FAILED, CONTENT_NOT_FOUND), CONTENT_NOT_FOUND);
   // YouTube has no photos: there, yt-dlp is right.
   assert.equal(await run(request.url, ENGINE_UNAVAILABLE, CONTENT_NOT_FOUND), CONTENT_NOT_FOUND);
+});
+
+test('an engine only gets the links of its platforms', async () => {
+  const engines = [
+    engine('cobalt', failWith(ErrorCode.ENGINE_UNAVAILABLE), true, [...MAIN, 'other']),
+    engine('yt-dlp', async () => assert.fail('must not run')),
+  ];
+  const result = await new Orchestrator(engines).download({ ...request, url: 'https://vimeo.com/1' });
+  assert.ok(!result.success);
+  assert.equal(result.attempts.length, 1);
+  assert.equal(result.error.code, ErrorCode.ENGINE_UNAVAILABLE);
 });
 
 test('after stop, new downloads fail at once', async () => {

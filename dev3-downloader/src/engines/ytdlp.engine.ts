@@ -12,7 +12,7 @@ import { env } from '../config/env.js';
 import { Availability } from '../core/availability.js';
 import { DownloaderError, ErrorCode } from '../core/errors.js';
 import { Limiter } from '../core/limiter.js';
-import { resolveRedirects } from '../core/url.js';
+import { detectPlatform, resolveRedirects } from '../core/url.js';
 import { createChildLogger } from '../utils/logger.js';
 
 const logger = createChildLogger('ytdlp-engine');
@@ -39,18 +39,10 @@ interface YtDlpOutput {
 }
 
 /**
- * The sites that Cobalt covers too. This is a security limit: many of yt-dlp's 1700 extractors
- * fetch an address taken from the link (generic, or bluesky with "did:web:<host>"), which would
- * let callers reach the private network. Before adding one, check that its hosts are fixed.
- * It also halves yt-dlp's start-up.
+ * This is a security limit: many of yt-dlp's 1700 extractors fetch an address taken from the
+ * link, which would let callers reach the private network. It also halves yt-dlp's start-up.
  */
-const EXTRACTORS = [
-  ...['youtube.*', 'instagram.*', 'tiktok.*', 'vm.tiktok'],
-  ...['twitter.*', '-twitter:shortener'],
-  ...['facebook.*', 'reddit', 'vimeo.*', 'twitch.*', 'pinterest.*', 'soundcloud.*'],
-  ...['dailymotion.*', 'streamable', 'tumblr', 'snapchat.*', 'bilibili.*', 'loom.*'],
-  ...['newgrounds.*', 'odnoklassniki', 'vk', 'vk:.*', 'rutube.*', 'xiaohongshu'],
-].join(',');
+const EXTRACTORS = 'youtube.*,instagram.*,tiktok.*,vm.tiktok,twitter.*,-twitter:shortener';
 
 // The first match wins. Rate limits go first because yt-dlp words them as login problems.
 const ERROR_PATTERNS: Array<[RegExp, ErrorCode]> = [
@@ -92,6 +84,9 @@ export class YtDlpEngine implements DownloadEngine {
 
   async download(request: DownloadRequest, signal?: AbortSignal): Promise<DownloadResult> {
     const url = await resolveRedirects(request.url, signal);
+    if (!this.supportedPlatforms.includes(detectPlatform(url))) {
+      throw new DownloaderError(ErrorCode.INVALID_URL, 'The link leads to another site');
+    }
     const output = await this.limiter.run(() => this.extract(url, request, signal), signal);
     return toResult(output);
   }

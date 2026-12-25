@@ -2,12 +2,12 @@
 
 API que recibe el enlace de una publicación y devuelve la URL directa de su vídeo, audio o imágenes. No guarda ni reenvía archivos: el cliente los descarga de la URL que recibe.
 
-Prueba dos motores en orden. Si uno falla, por el motivo que sea, pasa al siguiente:
+Para Instagram, TikTok, YouTube y X prueba dos motores en orden. Si uno falla, por el motivo que sea, pasa al siguiente:
 
 1. **[Cobalt](https://github.com/imputnet/cobalt)** (versión 11): rápido, saca fotos y carruseles. No usa cookies.
 2. **[yt-dlp](https://github.com/yt-dlp/yt-dlp)**: cubre lo que Cobalt no puede, y usa `cookies/cookies.txt` si existe.
 
-Plataformas principales: Instagram, TikTok, YouTube y X. También funcionan otros sitios de Cobalt (Facebook, Reddit, Vimeo, Twitch, Pinterest, SoundCloud…). yt-dlp está limitado a propósito a esa misma lista: muchos de sus otros extractores permitirían llegar a la red interna desde un enlace (`EXTRACTORS` en `src/engines/ytdlp.engine.ts`).
+Los [demás sitios de Cobalt](https://github.com/imputnet/cobalt/tree/main/api#supported-services) (Facebook, Reddit, Vimeo, Twitch, Pinterest, SoundCloud…) también funcionan, pero solo con él: si falla o está caído, no hay respaldo. yt-dlp está limitado a esas cuatro plataformas a propósito, porque muchos de sus otros extractores permitirían llegar a la red interna desde un enlace.
 
 ## Puesta en marcha
 
@@ -94,7 +94,7 @@ Las respuestas 429 y 503 llevan `Retry-After`. El detalle técnico de cada fallo
 
 ### `GET /health`
 
-Estado de cada motor. `status` es `degraded` cuando no funciona ninguno. El HTTP es siempre 200.
+Estado de cada motor y plataformas que cubre (`other` es cualquier otro sitio). `status` es `degraded` cuando no funciona ninguno. El HTTP es siempre 200.
 
 ## Límites conocidos
 
@@ -139,7 +139,7 @@ src/
 tests/              no usan la red: Cobalt y yt-dlp son simulados
 ```
 
-Para añadir un motor, implementa `DownloadEngine` (`src/types/index.ts`) y súmalo a la lista del constructor de `Orchestrator`. Si no puede con un enlace, tiene que lanzar `DownloaderError` con el código que corresponda.
+Para añadir un motor, implementa `DownloadEngine` (`src/types/index.ts`) y súmalo a la lista del constructor de `Orchestrator`. Solo recibe enlaces de sus `supportedPlatforms` (`other` es cualquier otro sitio). Si no puede con un enlace, tiene que lanzar `DownloaderError` con el código que corresponda.
 
 ## Scripts
 

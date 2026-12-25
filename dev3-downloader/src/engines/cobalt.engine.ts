@@ -39,7 +39,13 @@ const ERROR_CODES: Array<[RegExp, ErrorCode]> = [
 
 export class CobaltEngine implements DownloadEngine {
   public readonly name = 'cobalt';
-  public readonly supportedPlatforms: Platform[] = ['instagram', 'tiktok', 'youtube', 'twitter'];
+  public readonly supportedPlatforms: Platform[] = [
+    'instagram',
+    'tiktok',
+    'youtube',
+    'twitter',
+    'other',
+  ];
 
   private readonly baseUrl: string;
   private readonly availability = new Availability(() => this.probe(), 30_000, 5_000);
@@ -115,8 +121,14 @@ export class CobaltEngine implements DownloadEngine {
 
     if (body.status === 'error') {
       const code = body.error.code.replace(/^error\.api\./, '');
+      // On the main platforms it only means that Cobalt does not know that kind of link.
+      const unsupported =
+        /^(link\.|service\.(unsupported|disabled))/.test(code) &&
+        detectPlatform(request.url) === 'other';
       throw new DownloaderError(
-        ERROR_CODES.find(([pattern]) => pattern.test(code))?.[1] ?? ErrorCode.DOWNLOAD_FAILED,
+        unsupported
+          ? ErrorCode.INVALID_URL
+          : (ERROR_CODES.find(([pattern]) => pattern.test(code))?.[1] ?? ErrorCode.DOWNLOAD_FAILED),
         `Cobalt error: ${code}`,
         { retryAfter: Number(response.headers.get('retry-after')) || undefined }
       );

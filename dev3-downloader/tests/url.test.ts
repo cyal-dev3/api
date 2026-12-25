@@ -9,10 +9,10 @@ test('detectPlatform matches whole domains, not fragments', () => {
     ['https://youtu.be/1', 'youtube'],
     ['https://vm.tiktok.com/abc', 'tiktok'],
     ['https://X.com/a/status/1', 'twitter'],
-    ['https://www.netflix.com/x', 'unknown'],
-    ['https://evil-youtube.com/x', 'unknown'],
-    ['https://youtube.com.evil.com/x', 'unknown'],
-    ['https://youtube.com@evil.com/x', 'unknown'],
+    ['https://www.netflix.com/x', 'other'],
+    ['https://evil-youtube.com/x', 'other'],
+    ['https://youtube.com.evil.com/x', 'other'],
+    ['https://youtube.com@evil.com/x', 'other'],
   ] as const) {
     assert.equal(detectPlatform(url), platform, url);
   }

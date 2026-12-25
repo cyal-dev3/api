@@ -81,10 +81,12 @@ export class Orchestrator {
 
   private async run(request: DownloadRequest, signal: AbortSignal): Promise<OrchestratorResult> {
     const attempts: EngineAttempt[] = [];
+    const platform = detectPlatform(request.url);
 
     // Every failure moves on to the next engine: each one covers cases the other cannot
     // (Cobalt has no cookies, yt-dlp has no photos), so none of them settles the matter.
     for (const engine of this.engines) {
+      if (!engine.supportedPlatforms.includes(platform)) continue;
       const startTime = Date.now();
       try {
         if (!(await engine.isAvailable())) {
@@ -114,7 +116,7 @@ export class Orchestrator {
     // does not mean that there is nothing.
     const foundNothing =
       error.code === ErrorCode.INVALID_URL || error.code === ErrorCode.CONTENT_NOT_FOUND;
-    if (foundNothing && PHOTO_PLATFORMS.includes(detectPlatform(request.url))) {
+    if (foundNothing && PHOTO_PLATFORMS.includes(platform)) {
       error = errors.find(({ code }) => ERROR_INFO[code].retryable) ?? error;
     }
     return { success: false, error, attempts };

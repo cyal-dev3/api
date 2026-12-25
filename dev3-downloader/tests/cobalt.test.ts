@@ -116,6 +116,11 @@ test('classifies Cobalt errors by their code, whatever the HTTP status', async (
     failure(code);
     await assert.rejects(engine.download(request), { code: expected }, code);
   }
+  // Nobody else covers the other sites, so there it is final.
+  failure('link.invalid');
+  await assert.rejects(engine.download({ ...request, url: 'https://example.com/1' }), {
+    code: ErrorCode.INVALID_URL,
+  });
   failure('rate_exceeded', 429, { 'retry-after': '60' });
   await assert.rejects(engine.download(request), { code: ErrorCode.RATE_LIMITED, retryAfter: 60 });
 });

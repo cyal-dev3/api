@@ -1,4 +1,5 @@
-export type Platform = 'instagram' | 'tiktok' | 'youtube' | 'twitter' | 'unknown';
+/** "other" is any other site. */
+export type Platform = 'instagram' | 'tiktok' | 'youtube' | 'twitter' | 'other';
 
 export type MediaType = 'video' | 'audio' | 'image';
 
@@ -28,6 +29,7 @@ export interface DownloadRequest {
 
 export interface DownloadEngine {
   readonly name: string;
+  /** The orchestrator only sends it links of these. */
   readonly supportedPlatforms: Platform[];
   /** Resolves with a usable result or rejects with a DownloaderError. */
   download(request: DownloadRequest, signal?: AbortSignal): Promise<DownloadResult>;

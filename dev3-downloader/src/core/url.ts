@@ -1,11 +1,11 @@
 import type { Platform } from '../types/index.js';
 import { DownloaderError, ErrorCode } from './errors.js';
 
-const PLATFORM_HOSTS: Record<Exclude<Platform, 'unknown'>, string[]> = {
+const PLATFORM_HOSTS: Record<Exclude<Platform, 'other'>, string[]> = {
   instagram: ['instagram.com', 'instagr.am'],
   tiktok: ['tiktok.com'],
   youtube: ['youtube.com', 'youtu.be', 'youtube-nocookie.com'],
-  twitter: ['twitter.com', 'x.com'],
+  twitter: ['twitter.com', 'x.com', 't.co'],
 };
 
 const REDIRECT_HOSTS = ['instagr.am', 't.co', 'm.tiktok.com', 'lite.tiktok.com'];
@@ -19,7 +19,7 @@ export function detectPlatform(url: string): Platform {
   for (const [platform, domains] of Object.entries(PLATFORM_HOSTS)) {
     if (domains.some((domain) => matchesHost(host, domain))) return platform as Platform;
   }
-  return 'unknown';
+  return 'other';
 }
 
 function isRedirectOnly(url: string): boolean {
