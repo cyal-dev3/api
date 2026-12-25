@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /dev3-downloader
+    schedule:
+      interval: weekly
+    groups:
+      minor:
+        update-types: [minor, patch]
+
+  # yt-dlp: when a site changes, the fix is in a new version.
+  - package-ecosystem: pip
+    directory: /dev3-downloader/docker
+    schedule:
+      interval: daily
+
+  - package-ecosystem: docker
+    directory: /dev3-downloader/docker
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

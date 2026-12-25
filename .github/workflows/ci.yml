@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: dev3-downloader
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: dev3-downloader/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm audit --audit-level=high
+
+  # Both engines were once broken only inside Docker.
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker compose up -d --build --wait --wait-timeout 120
+      - name: Both engines are available
+        run: |
+          for _ in $(seq 10); do
+            curl -s localhost:3000/health | tee health.json
+            jq -e 'all(.engines[]; .available)' health.json && exit 0
+            sleep 3
+          done
+          exit 1
+      - if: failure()
+        run: docker compose logs
