@@ -12,12 +12,16 @@ Plataformas principales: Instagram, TikTok, YouTube y X. También funcionan otro
 ## Puesta en marcha
 
 ```bash
-cp .env.example .env    # ajusta COBALT_PUBLIC_URL
+cp .env.example .env    # rellena COBALT_API_KEY y ajusta COBALT_PUBLIC_URL
 docker compose up -d --build
 curl localhost:3000/health
 ```
 
-`COBALT_PUBLIC_URL` tiene que ser una dirección de Cobalt que alcance **quien descarga los archivos**: Cobalt la usa para construir sus enlaces. El valor por defecto, `http://localhost:9000`, solo sirve si el cliente está en la misma máquina.
+`COBALT_API_KEY` es obligatoria y tiene que ser un UUID en minúsculas (`uuidgen | tr A-Z a-z`). Solo la usa la API para hablar con Cobalt; tus clientes no la necesitan.
+
+`COBALT_PUBLIC_URL` tiene que ser una dirección de Cobalt que alcance **quien descarga los archivos**: Cobalt la usa para construir sus enlaces. El valor por defecto, `http://localhost:9000`, solo sirve si el cliente está en la misma máquina. Si pones otra dirección, pon también `COBALT_BIND=0.0.0.0`: sin eso, el puerto de Cobalt solo escucha en la propia máquina y los enlaces no abrirán.
+
+La API también se publica solo en la propia máquina. Para abrirla a otras, pon en `.env` una `API_KEY` (`openssl rand -hex 32`) y `API_BIND=0.0.0.0`.
 
 En desarrollo hace falta Node 22 o superior y yt-dlp en el PATH (`pip install "yt-dlp[default]"`). En `.env`, `COBALT_URL` tiene que apuntar a un Cobalt accesible desde tu máquina; sin él solo funciona yt-dlp.
 
@@ -29,6 +33,8 @@ npm run dev
 ## API
 
 ### `POST /v1/download`
+
+Si hay `API_KEY`, cada petición tiene que llevar la cabecera `Authorization: Bearer <clave>`.
 
 | Campo | Valores | Por defecto |
 |---|---|---|
@@ -75,6 +81,7 @@ npm run dev
 | HTTP | `code` | Significado |
 |---|---|---|
 | 400 | `VALIDATION_ERROR`, `BAD_REQUEST`, `INVALID_URL` | Petición mal formada, o enlace no admitido |
+| 401 | `UNAUTHORIZED` | Falta la clave de la API o no es correcta |
 | 403 | `CONTENT_PRIVATE` | Privado, con restricción de edad o requiere sesión |
 | 404 | `CONTENT_NOT_FOUND` | No existe o no tiene nada que descargar |
 | 410 | `CONTENT_DELETED` | Eliminado |
@@ -94,7 +101,7 @@ Estado de cada motor. `status` es `degraded` cuando no funciona ninguno. El HTTP
 - **YouTube con yt-dlp**: Google firma la URL para la IP del servidor, así que otra máquina suele recibir 403, y solo hay un archivo con audio y vídeo a 360p como máximo. Para YouTube, lo fiable es el enlace de Cobalt, que pasa por su propio servidor.
 - **Los enlaces caducan**: los de Cobalt a los 10 minutos (`COBALT_TUNNEL_LIFESPAN`) y los directos cuando decida cada plataforma. Descarga en cuanto recibas la respuesta.
 - **Memoria**: cada extracción de YouTube con yt-dlp llega a unos 310 MB. Si cambias `YTDLP_CONCURRENCY`, ajusta `mem_limit` en `docker-compose.yml`.
-- **Ni la API ni Cobalt piden autenticación**. Si el servidor es público, pon delante un proxy que la exija.
+- **Sin `API_KEY` la API no pide autenticación**, ni limita las peticiones por cliente. Tampoco cifra: para usarla por internet pon delante un proxy con HTTPS, o la clave viajará en claro.
 
 ## Mantenimiento
 
@@ -104,7 +111,15 @@ Cuando una plataforma deja de funcionar, casi siempre basta con actualizar yt-dl
 docker compose up -d --build api
 ```
 
-`cookies/cookies.txt` va en formato Netscape. yt-dlp trabaja sobre una copia temporal, así que el original no cambia.
+Para recoger los parches de seguridad del sistema y de FFmpeg hay que reconstruir sin caché, por ejemplo una vez al mes:
+
+```bash
+docker compose build --pull --no-cache && docker compose up -d
+```
+
+`docker/cobalt.Dockerfile` existe solo para adelantar parches que la imagen oficial de Cobalt aún no trae (FFmpeg y varias librerías). Cuando los traiga, se puede volver a ella.
+
+`cookies/cookies.txt` va en formato Netscape. yt-dlp trabaja sobre una copia temporal, así que el original no cambia. **Usa una cuenta secundaria**: quien pueda usar la API puede abrir cualquier publicación que vea esa cuenta. Sus listas privadas (historial, ver más tarde) no se pueden pedir, porque con cookies yt-dlp no sigue listas, tampoco las públicas.
 
 ## Estructura
 

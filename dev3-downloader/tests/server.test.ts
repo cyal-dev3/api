@@ -8,14 +8,14 @@ import type { DownloadEngine } from '../src/types/index.js';
 
 const URL_OK = 'https://www.youtube.com/watch?v=1';
 
-function serverWith(download: DownloadEngine['download'], available = true) {
+function serverWith(download: DownloadEngine['download'], available = true, apiKey = '') {
   const engine = {
     name: 'fake',
     supportedPlatforms: [],
     download,
     isAvailable: async () => available,
   };
-  return buildServer(new Orchestrator([engine]));
+  return buildServer(new Orchestrator([engine]), apiKey);
 }
 const ok = async () => ({ url: 'https://cdn/v', type: 'video' as const, filename: 'v.mp4' });
 
@@ -67,6 +67,21 @@ test('a bad request is a 4xx, not a 500', async () => {
   }
 });
 
+test('with an API key, only requests that carry it get in', async () => {
+  const app = serverWith(ok, true, 'a-long-enough-key');
+  const status = async (headers: Record<string, string>) =>
+    (await post(app, { url: URL_OK }, headers)).statusCode;
+
+  assert.equal(await status({}), 401);
+  assert.equal(await status({ authorization: 'Bearer wrong' }), 401);
+  assert.equal(await status({ authorization: 'Bearer ' }), 401);
+  assert.equal(await status({ authorization: 'a-long-enough-key' }), 401);
+  assert.equal(await status({ authorization: 'Bearer a-long-enough-key' }), 200);
+  // Refused before reading the body.
+  assert.equal((await post(app, '{bad')).statusCode, 401);
+  assert.equal((await app.inject('/health')).statusCode, 200);
+});
+
 test('cleans the link before using it', async () => {
   let received = '';
   const app = serverWith(async ({ url }) => {
@@ -116,6 +131,12 @@ test('failures carry the right status and never the detail of the engine', async
   const { error } = response.json<{ error: Record<string, unknown> }>();
   assert.equal(error.code, 'RATE_LIMITED');
   assert.equal(error.retryable, true);
+});
+
+test('does not wait forever for a request that never ends', () => {
+  const { requestTimeout, headersTimeout } = serverWith(ok).server;
+  assert.ok(requestTimeout > 0);
+  assert.ok(headersTimeout < requestTimeout, 'otherwise Node ignores requestTimeout');
 });
 
 test('health says when no engine works', async () => {

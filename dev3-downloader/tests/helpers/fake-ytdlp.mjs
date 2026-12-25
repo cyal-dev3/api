@@ -43,6 +43,9 @@ switch (scenario) {
   case 'audio':
     print({ ext: 'm4a', vcodec: 'none' });
     break;
+  case 'feed':
+    print({ _type: 'url', title: 'PRIVATE', url: 'https://www.youtube.com/watch?v=x' });
+    break;
   case 'hls':
     print({ protocol: 'm3u8_native' });
     break;

@@ -6,6 +6,10 @@ import { logger } from './utils/logger.js';
 const orchestrator = new Orchestrator();
 const app = buildServer(orchestrator);
 
+if (!env.API_KEY && env.NODE_ENV === 'production') {
+  logger.warn('API_KEY is not set: anyone who can reach this port can use the API');
+}
+
 let stopping = false;
 
 async function shutdown(signal: string) {

@@ -1,13 +1,18 @@
-import { randomUUID } from 'node:crypto';
-import Fastify, { type FastifyError } from 'fastify';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import Fastify, { type FastifyError, type FastifyReply, type FastifyRequest } from 'fastify';
+import { env } from './config/env.js';
 import { createDownloadHandler, createHealthHandler } from './controllers/download.controller.js';
 import { Orchestrator } from './core/orchestrator.js';
 import { logger } from './utils/logger.js';
 
-export function buildServer(orchestrator = new Orchestrator()) {
+export function buildServer(orchestrator = new Orchestrator(), apiKey = env.API_KEY) {
   const app = Fastify({
     logger: false,
     bodyLimit: 16 * 1024,
+    // To receive the request, not to answer it. Fastify's default is to wait forever, and Node
+    // ignores requestTimeout unless headersTimeout (60 s by default) is shorter.
+    requestTimeout: 30_000,
+    http: { headersTimeout: 10_000 },
     genReqId: (request) => {
       const id = request.headers['x-request-id'];
       return typeof id === 'string' && /^[\w-]{1,64}$/.test(id) ? id : `req_${randomUUID()}`;
@@ -69,7 +74,11 @@ export function buildServer(orchestrator = new Orchestrator()) {
 
   app.get('/health', createHealthHandler(orchestrator));
 
-  app.post('/v1/download', createDownloadHandler(orchestrator));
+  app.post(
+    '/v1/download',
+    { onRequest: apiKey ? requireApiKey(apiKey) : [] },
+    createDownloadHandler(orchestrator)
+  );
 
   app.get('/', async () => ({
     name: 'dev3-downloader',
@@ -81,4 +90,23 @@ export function buildServer(orchestrator = new Orchestrator()) {
   }));
 
   return app;
+}
+
+function requireApiKey(apiKey: string) {
+  // Hashed, so that the comparison takes the same time whatever the length and content.
+  const digest = (text: string) => createHash('sha256').update(text).digest();
+  const expected = digest(apiKey);
+
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    const given = /^Bearer (.+)$/i.exec(request.headers.authorization ?? '')?.[1] ?? '';
+    if (timingSafeEqual(digest(given), expected)) return;
+    return reply
+      .status(401)
+      .header('WWW-Authenticate', 'Bearer')
+      .send({
+        success: false,
+        error: { code: 'UNAUTHORIZED', message: 'Missing or wrong API key' },
+        meta: { requestId: request.id },
+      });
+  };
 }

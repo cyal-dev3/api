@@ -151,6 +151,17 @@ test('gives each run a writable copy of the cookies and deletes it', async () =>
   assert.equal(existsSync(run.cookies_path ?? ''), false);
 });
 
+test('with a session, lists are not followed nor their entries returned', async () => {
+  const cookies = join(dir, 'account.txt');
+  writeFileSync(cookies, 'jar');
+  const withSession = new YtDlpEngine(FAKE, cookies);
+  await assert.rejects(withSession.download(watch('feed')), { code: ErrorCode.INVALID_URL });
+  assert.ok(lastRun().args.includes('--flat-playlist'));
+
+  await engine.download(watch('ok'));
+  assert.ok(!lastRun().args.includes('--flat-playlist'));
+});
+
 test('a missing binary is reported as an unavailable engine', async () => {
   const missing = new YtDlpEngine(join(dir, 'nope'));
   assert.equal(await missing.isAvailable(), false);

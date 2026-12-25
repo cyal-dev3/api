@@ -23,6 +23,8 @@ const TIMEOUT_MS = 60_000;
 const JS_RUNTIMES_VERSION = '2025.11.12';
 
 interface YtDlpOutput {
+  /** "url" and "url_transparent" are entries of a list, with the link of a page, not of a file. */
+  _type?: string;
   id: string;
   title?: string;
   url?: string;
@@ -177,7 +179,9 @@ export class YtDlpEngine implements DownloadEngine {
       ...['--ies', EXTRACTORS],
     ];
 
-    if (cookiesFile) args.push('--cookies', cookiesFile);
+    // With a session, lists are not followed: they include the private ones of its account
+    // (history, watch later, likes), which any client could then read item by item.
+    if (cookiesFile) args.push('--cookies', cookiesFile, '--flat-playlist');
 
     // "b" is a single file with video and audio; "res" is the smaller side, so it also works
     // for vertical video, and it only sorts, so there is always a match.
@@ -201,14 +205,19 @@ export class YtDlpEngine implements DownloadEngine {
 }
 
 function parseOutput(stdout: string): (YtDlpOutput & { url: string }) | undefined {
+  let isList = false;
   for (const line of stdout.split('\n')) {
     if (!line.startsWith('{')) continue;
     try {
       const output = JSON.parse(line) as YtDlpOutput;
-      if (output.url) return { ...output, url: output.url };
+      if (output._type?.startsWith('url')) isList = true;
+      else if (output.url) return { ...output, url: output.url };
     } catch {
       // A run that was cut short can leave half a line.
     }
+  }
+  if (isList) {
+    throw new DownloaderError(ErrorCode.INVALID_URL, 'Lists are not followed with a session');
   }
   return undefined;
 }

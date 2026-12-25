@@ -8,14 +8,16 @@ services:
     container_name: dev3-api
     # Reaps the processes that yt-dlp leaves behind when it is cancelled.
     init: true
+    # Only this machine by default. To open it, set API_BIND=0.0.0.0 and an API_KEY.
     ports:
-      - "3000:3000"
+      - "${API_BIND:-127.0.0.1}:3000:3000"
     environment:
       - NODE_ENV=production
       - PORT=3000
       - HOST=0.0.0.0
+      - API_KEY=${API_KEY:-}
       - COBALT_URL=http://cobalt:9000
-      - COBALT_API_KEY=${COBALT_API_KEY:-}
+      - COBALT_API_KEY=${COBALT_API_KEY:?set it in .env, see .env.example}
       - YTDLP_PATH=yt-dlp
       - YTDLP_CONCURRENCY=${YTDLP_CONCURRENCY:-4}
       - YTDLP_QUEUE=${YTDLP_QUEUE:-50}
@@ -29,6 +31,10 @@ services:
     # Room for YTDLP_CONCURRENCY=4: each YouTube extraction peaks at about 310 MB.
     mem_limit: 1536m
     pids_limit: 256
+    # The copies of the cookies go to /tmp: in memory, they never reach the disk.
+    read_only: true
+    tmpfs:
+      - /tmp
     cap_drop:
       - ALL
     security_opt:
@@ -42,22 +48,33 @@ services:
       retries: 3
 
   cobalt:
-    image: ghcr.io/imputnet/cobalt:11
+    build:
+      context: docker
+      dockerfile: cobalt.Dockerfile
     container_name: dev3-cobalt
     init: true
     read_only: true
+    # Has to be reachable by whoever downloads the files: see COBALT_PUBLIC_URL.
     ports:
-      - "9000:9000"
+      - "${COBALT_BIND:-127.0.0.1}:9000:9000"
     environment:
       - API_PORT=9000
       # Cobalt builds its download links with this address: clients must be able to reach it.
       - API_URL=${COBALT_PUBLIC_URL:-http://localhost:9000}
-      # Its defaults (20 and 40 per minute and IP) are for the public; here the API is one client.
-      - RATELIMIT_MAX=${COBALT_RATELIMIT_MAX:-300}
-      - TUNNEL_RATELIMIT_MAX=${COBALT_RATELIMIT_MAX:-300}
+      # The links are signed and need no key. Everything else does.
+      - API_AUTH_REQUIRED=1
+      - 'API_KEY_URL=data:application/json,{"${COBALT_API_KEY}":{"limit":"unlimited"}}'
+      # Downloads per minute and IP. The default, 40, is short for a proxy or a bot.
+      - TUNNEL_RATELIMIT_MAX=${COBALT_TUNNEL_RATELIMIT_MAX:-300}
       # Seconds that a link lasts. The default is 90.
       - TUNNEL_LIFESPAN=${COBALT_TUNNEL_LIFESPAN:-600}
     restart: unless-stopped
+    # Each download in progress may run an FFmpeg. No pids_limit: Cobalt crashes on reaching it.
+    mem_limit: 2g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - downloader-network
     healthcheck:
@@ -68,7 +85,10 @@ services:
 
   # Nothing uses it yet. Start it with: docker compose --profile redis up -d
   redis:
-    image: redis:alpine
+    build:
+      dockerfile_inline: |
+        FROM redis:alpine
+        RUN apk upgrade --no-cache
     container_name: dev3-redis
     profiles:
       - redis

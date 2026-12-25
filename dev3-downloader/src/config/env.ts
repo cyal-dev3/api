@@ -7,6 +7,7 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   HOST: z.string().default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+  API_KEY: z.union([z.literal(''), z.string().min(16)]).optional(),
   COBALT_URL: z
     .string()
     .url()
