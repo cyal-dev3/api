@@ -1,176 +1,198 @@
+import { extname } from 'node:path';
 import type {
   DownloadEngine,
   DownloadRequest,
-  EngineResponse,
-  CobaltApiResponse,
+  DownloadResult,
+  MediaItem,
+  MediaType,
   Platform,
+  Quality,
 } from '../types/index.js';
 import { env } from '../config/env.js';
-import { createChildLogger } from '../utils/logger.js';
-import {
-  NetworkError,
-  ContentPrivateError,
-  ContentNotFoundError,
-  EngineUnavailableError,
-  parseErrorMessage,
-  ErrorCode,
-  DownloaderError,
-} from '../core/errors.js';
+import { Availability } from '../core/availability.js';
+import { DownloaderError, ErrorCode } from '../core/errors.js';
+import { detectPlatform } from '../core/url.js';
 
-const logger = createChildLogger('cobalt-engine');
+interface PickerItem {
+  type: 'photo' | 'video' | 'gif';
+  url?: string;
+  thumb?: string;
+}
+
+type CobaltResponse =
+  | { status: 'tunnel' | 'redirect'; url?: string; filename?: string }
+  | { status: 'picker'; picker: PickerItem[]; audio?: string; audioFilename?: string }
+  | { status: 'local-processing' }
+  | { status: 'error'; error: { code: string } };
+
+const VIDEO_QUALITY: Record<Quality, string> = { best: 'max', medium: '720', low: '480' };
+
+const EXTENSION: Record<MediaType, string> = { video: 'mp4', audio: 'mp3', image: 'jpg' };
+
+// Codes without their "error.api." prefix. "unavailable" and "fetch.empty" are left out on
+// purpose: Cobalt also answers them for posts that exist but that it could not read.
+const ERROR_CODES: Array<[RegExp, ErrorCode]> = [
+  [/^content\.(\w+\.)?(private|age|paid)$/, ErrorCode.CONTENT_PRIVATE],
+  [/^(rate_exceeded|fetch\.rate)$/, ErrorCode.RATE_LIMITED],
+  [/^(auth\.|youtube\.(login|token_expired|no_session_tokens))/, ErrorCode.ENGINE_UNAVAILABLE],
+];
 
 export class CobaltEngine implements DownloadEngine {
   public readonly name = 'cobalt';
-  public readonly supportedPlatforms: Platform[] = [
-    'instagram',
-    'tiktok',
-    'youtube',
-    'twitter',
-  ];
+  public readonly supportedPlatforms: Platform[] = ['instagram', 'tiktok', 'youtube', 'twitter'];
 
   private readonly baseUrl: string;
+  private readonly availability = new Availability(() => this.probe(), 30_000, 5_000);
 
-  constructor(baseUrl?: string) {
-    this.baseUrl = baseUrl ?? env.COBALT_URL;
+  constructor(baseUrl: string = env.COBALT_URL) {
+    this.baseUrl = baseUrl.replace(/\/+$/, '');
   }
 
-  async isAvailable(): Promise<boolean> {
+  isAvailable(): Promise<boolean> {
+    return this.availability.get();
+  }
+
+  async download(request: DownloadRequest, signal?: AbortSignal): Promise<DownloadResult> {
+    const response = await this.request(request, signal);
+    const result = this.toResult(response, request);
+
+    // The rest are not worth the wait: their tunnels fail with a proper error status.
+    const canBeEmpty = request.audioOnly || detectPlatform(request.url) === 'youtube';
+    if (response.status === 'tunnel' && canBeEmpty) {
+      await this.assertTunnelHasData(result.url, signal);
+    }
+    return result;
+  }
+
+  private async probe(): Promise<boolean> {
     try {
-      const response = await fetch(this.baseUrl, {
-        method: 'GET',
-        signal: AbortSignal.timeout(5000),
-      });
+      const response = await fetch(this.baseUrl, { signal: AbortSignal.timeout(2000) });
+      await response.body?.cancel();
       return response.ok;
     } catch {
-      logger.warn({ baseUrl: this.baseUrl }, 'Cobalt service unavailable');
       return false;
     }
   }
 
-  async download(request: DownloadRequest): Promise<EngineResponse> {
-    logger.info({ url: request.url }, 'Starting Cobalt download');
-
+  private async request(
+    request: DownloadRequest,
+    signal?: AbortSignal
+  ): Promise<Exclude<CobaltResponse, { status: 'error' }>> {
+    let response: Response;
+    let body: CobaltResponse;
     try {
-      const response = await fetch(`${this.baseUrl}/`, {
+      response = await fetch(`${this.baseUrl}/`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
+          ...(env.COBALT_API_KEY && { Authorization: `Api-Key ${env.COBALT_API_KEY}` }),
         },
         body: JSON.stringify({
           url: request.url,
           downloadMode: request.audioOnly ? 'audio' : 'auto',
+          videoQuality: VIDEO_QUALITY[request.quality],
           filenameStyle: 'basic',
+          convertGif: false,
         }),
-        signal: AbortSignal.timeout(30000),
+        signal: withTimeout(15_000, signal),
       });
 
-      if (!response.ok) {
-        const errorText = await response.text();
-        throw new NetworkError(
-          `Cobalt API returned ${response.status}: ${errorText}`,
-          this.name
-        );
+      // Errors come as JSON with a 4xx/5xx status; anything else is not Cobalt answering.
+      if (!response.headers.get('content-type')?.includes('application/json')) {
+        await response.body?.cancel();
+        throw new DownloaderError(ErrorCode.NETWORK_ERROR, `Cobalt returned ${response.status}`);
       }
-
-      const data = (await response.json()) as CobaltApiResponse;
-
-      logger.debug({ status: data.status }, 'Cobalt response received');
-
-      if (data.status === 'error') {
-        return this.handleCobaltError(data.error ?? 'Unknown error');
-      }
-
-      const mediaUrl = this.extractMediaUrl(data);
-      if (!mediaUrl) {
-        return {
-          success: false,
-          error: 'No media URL found in Cobalt response',
-          retryable: false,
-        };
-      }
-
-      const filename = data.filename ?? this.generateFilename(request.url, data);
-
-      logger.info({ filename, mediaUrl }, 'Cobalt download successful');
-
-      return {
-        success: true,
-        data: {
-          url: mediaUrl,
-          type: request.audioOnly ? 'audio' : 'video',
-          filename,
-        },
-        retryable: false,
-      };
+      body = (await response.json()) as CobaltResponse;
     } catch (error) {
-      if (error instanceof DownloaderError) {
-        return {
-          success: false,
-          error: error.message,
-          retryable: error.retryable,
-        };
+      if (error instanceof DownloaderError) throw error;
+      signal?.throwIfAborted();
+      this.availability.invalidate();
+      throw new DownloaderError(ErrorCode.NETWORK_ERROR, `Cobalt request failed: ${String(error)}`, {
+        cause: error,
+      });
+    }
+
+    if (body.status === 'error') {
+      const code = body.error.code.replace(/^error\.api\./, '');
+      throw new DownloaderError(
+        ERROR_CODES.find(([pattern]) => pattern.test(code))?.[1] ?? ErrorCode.DOWNLOAD_FAILED,
+        `Cobalt error: ${code}`,
+        { retryAfter: Number(response.headers.get('retry-after')) || undefined }
+      );
+    }
+    return body;
+  }
+
+  private toResult(
+    response: Exclude<CobaltResponse, { status: 'error' }>,
+    { url, audioOnly }: DownloadRequest
+  ): DownloadResult {
+    const fallbackName = (type: MediaType) =>
+      `${detectPlatform(url)}_${Date.now()}.${EXTENSION[type]}`;
+
+    if (response.status === 'tunnel' || response.status === 'redirect') {
+      const type = response.filename
+        ? mediaTypeOf(response.filename)
+        : audioOnly
+          ? 'audio'
+          : 'video';
+      if (response.url && (!audioOnly || type === 'audio')) {
+        return { url: response.url, type, filename: response.filename ?? fallbackName(type) };
       }
-
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      logger.error({ error: errorMessage }, 'Cobalt download failed');
-
-      if (errorMessage.includes('timeout') || errorMessage.includes('ECONNREFUSED')) {
-        throw new EngineUnavailableError('Cobalt service timeout', this.name);
+    } else if (response.status === 'picker' && audioOnly) {
+      if (response.audio) {
+        const filename = response.audioFilename ?? fallbackName('audio');
+        return { url: response.audio, type: 'audio', filename };
       }
-
-      return {
-        success: false,
-        error: errorMessage,
-        retryable: true,
-      };
-    }
-  }
-
-  private extractMediaUrl(data: CobaltApiResponse): string | undefined {
-    if (data.status === 'tunnel' || data.status === 'redirect') {
-      return data.url;
+    } else if (response.status === 'picker') {
+      // Cobalt leaves out the url of the photos whose format it does not know.
+      const items = response.picker.flatMap(({ type, url, thumb }): MediaItem[] =>
+        url ? [{ url, type: type === 'photo' ? 'image' : 'video', thumbnail: thumb }] : []
+      );
+      const main = items.find(({ type }) => type === 'video') ?? items[0];
+      if (main) return { ...main, filename: fallbackName(main.type), items };
     }
 
-    if (data.status === 'picker' && data.urls?.length) {
-      const video = data.urls.find((u) => u.type === 'video');
-      return video?.url ?? data.urls[0]?.url;
+    throw new DownloaderError(
+      ErrorCode.DOWNLOAD_FAILED,
+      `Cobalt has no ${audioOnly ? 'audio' : 'media'} in its "${response.status}" response`
+    );
+  }
+
+  /**
+   * When YouTube blocks Cobalt, or it cannot convert the audio (always, with TikTok on 11.7),
+   * the tunnel still answers 200, but with an empty body.
+   */
+  private async assertTunnelHasData(tunnelUrl: string, signal?: AbortSignal): Promise<void> {
+    // The public address of Cobalt may not be reachable from here; COBALT_URL is.
+    const { pathname, search } = new URL(tunnelUrl);
+    let empty: boolean;
+    try {
+      const response = await fetch(`${new URL(this.baseUrl).origin}${pathname}${search}`, {
+        signal: withTimeout(8000, signal),
+      });
+      const reader = response.body?.getReader();
+      const chunk = await reader?.read();
+      await reader?.cancel();
+      // 429 is Cobalt's limit on this server, not a problem with the file.
+      empty = response.status !== 429 && (!response.ok || !chunk?.value);
+    } catch {
+      signal?.throwIfAborted();
+      return; // Slow is not the same as empty.
     }
-
-    return undefined;
+    if (empty) throw new DownloaderError(ErrorCode.DOWNLOAD_FAILED, 'The Cobalt tunnel is empty');
   }
+}
 
-  private handleCobaltError(errorMessage: string): EngineResponse {
-    const code = parseErrorMessage(errorMessage);
+function withTimeout(ms: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
-    switch (code) {
-      case ErrorCode.CONTENT_PRIVATE:
-        throw new ContentPrivateError(errorMessage, this.name);
-      case ErrorCode.CONTENT_DELETED:
-      case ErrorCode.CONTENT_NOT_FOUND:
-        throw new ContentNotFoundError(errorMessage, this.name);
-      default:
-        return {
-          success: false,
-          error: errorMessage,
-          retryable: code === ErrorCode.NETWORK_ERROR || code === ErrorCode.RATE_LIMITED,
-        };
-    }
-  }
-
-  private generateFilename(url: string, data: CobaltApiResponse): string {
-    const platform = this.detectPlatform(url);
-    const timestamp = Date.now();
-    const extension = data.status === 'tunnel' ? 'mp4' : 'mp4';
-    return `${platform}_${timestamp}.${extension}`;
-  }
-
-  private detectPlatform(url: string): string {
-    const host = new URL(url).hostname.toLowerCase();
-    if (host.includes('instagram')) return 'instagram';
-    if (host.includes('tiktok')) return 'tiktok';
-    if (host.includes('youtube') || host.includes('youtu.be')) return 'youtube';
-    if (host.includes('twitter') || host.includes('x.com')) return 'twitter';
-    return 'media';
-  }
+function mediaTypeOf(filename: string): MediaType {
+  const extension = extname(filename).toLowerCase();
+  if (/^\.(jpe?g|png|webp|gif|heic|avif)$/.test(extension)) return 'image';
+  if (/^\.(mp3|m4a|ogg|opus|wav)$/.test(extension)) return 'audio';
+  return 'video';
 }

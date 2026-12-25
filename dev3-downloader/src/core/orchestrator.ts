@@ -1,163 +1,131 @@
 import type {
   DownloadEngine,
   DownloadRequest,
-  OrchestratorResult,
-  EngineAttempt,
+  DownloadResult,
+  EngineStatus,
   Platform,
 } from '../types/index.js';
 import { CobaltEngine } from '../engines/cobalt.engine.js';
 import { YtDlpEngine } from '../engines/ytdlp.engine.js';
 import { createChildLogger } from '../utils/logger.js';
-import { DownloaderError, InvalidUrlError } from './errors.js';
+import { DownloaderError, ERROR_INFO, ErrorCode, mostSpecificError } from './errors.js';
+import { detectPlatform } from './url.js';
 
 const logger = createChildLogger('orchestrator');
 
+const PHOTO_PLATFORMS: Platform[] = ['instagram', 'tiktok', 'twitter'];
+
+export interface EngineAttempt {
+  engine: string;
+  error?: DownloaderError;
+  durationMs: number;
+}
+
+export type OrchestratorResult =
+  | { success: true; data: DownloadResult; engine: string; attempts: EngineAttempt[] }
+  | { success: false; error: DownloaderError; attempts: EngineAttempt[] };
+
+interface Job {
+  promise: Promise<OrchestratorResult>;
+  controller: AbortController;
+  waiters: number;
+}
+
 export class Orchestrator {
-  private readonly engines: DownloadEngine[];
+  private readonly jobs = new Map<string, Job>();
+  private stopping?: DownloaderError;
 
-  constructor(engines?: DownloadEngine[]) {
-    this.engines = engines ?? [new CobaltEngine(), new YtDlpEngine()];
-  }
+  constructor(
+    private readonly engines: DownloadEngine[] = [new CobaltEngine(), new YtDlpEngine()]
+  ) {}
 
-  async download(request: DownloadRequest): Promise<OrchestratorResult> {
-    const platform = this.detectPlatform(request.url);
-    logger.info({ url: request.url, platform }, 'Processing download request');
+  /** Identical requests in progress share one extraction, cancelled when nobody waits for it. */
+  async download(request: DownloadRequest, signal?: AbortSignal): Promise<OrchestratorResult> {
+    signal?.throwIfAborted();
+    if (this.stopping) throw this.stopping;
 
-    if (platform === 'unknown') {
-      logger.warn({ url: request.url }, 'Unknown platform');
+    const key = JSON.stringify([request.url, request.quality, request.audioOnly]);
+    let job = this.jobs.get(key);
+    if (!job) {
+      const controller = new AbortController();
+      job = { promise: this.run(request, controller.signal), controller, waiters: 0 };
+      this.jobs.set(key, job);
     }
 
-    const attempts: EngineAttempt[] = [];
-
-    for (const engine of this.engines) {
-      const startTime = Date.now();
-
-      logger.info({ engine: engine.name }, 'Attempting download');
-
-      try {
-        const available = await engine.isAvailable();
-        if (!available) {
-          logger.warn({ engine: engine.name }, 'Engine not available, skipping');
-          attempts.push({
-            engine: engine.name,
-            success: false,
-            error: 'Engine unavailable',
-            durationMs: Date.now() - startTime,
-          });
-          continue;
-        }
-
-        const response = await engine.download(request);
-
-        attempts.push({
-          engine: engine.name,
-          success: response.success,
-          error: response.error,
-          durationMs: Date.now() - startTime,
-        });
-
-        if (response.success && response.data) {
-          logger.info(
-            {
-              engine: engine.name,
-              durationMs: Date.now() - startTime,
-            },
-            'Download successful'
-          );
-
-          return {
-            success: true,
-            data: response.data,
-            engine: engine.name,
-            attempts,
-          };
-        }
-
-        if (!response.retryable) {
-          logger.warn(
-            { engine: engine.name, error: response.error },
-            'Non-retryable error, stopping fallback chain'
-          );
-          break;
-        }
-
-        logger.info(
-          { engine: engine.name, error: response.error },
-          'Engine failed, trying next'
-        );
-      } catch (error) {
-        const durationMs = Date.now() - startTime;
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-
-        attempts.push({
-          engine: engine.name,
-          success: false,
-          error: errorMessage,
-          durationMs,
-        });
-
-        if (error instanceof DownloaderError && !error.retryable) {
-          logger.warn(
-            { engine: engine.name, error: errorMessage },
-            'Non-retryable error encountered'
-          );
-          break;
-        }
-
-        logger.error(
-          { engine: engine.name, error: errorMessage },
-          'Engine threw exception, trying next'
-        );
-      }
-    }
-
-    logger.error({ attempts }, 'All engines failed');
-
-    return {
-      success: false,
-      engine: 'none',
-      attempts,
-    };
-  }
-
-  detectPlatform(url: string): Platform {
+    job.waiters++;
     try {
-      const urlObj = new URL(url);
-      const host = urlObj.hostname.toLowerCase();
-
-      if (host.includes('instagram.com') || host.includes('instagr.am')) {
-        return 'instagram';
+      return await abortable(job.promise, signal);
+    } finally {
+      if (--job.waiters === 0) {
+        this.jobs.delete(key);
+        job.controller.abort();
       }
-      if (host.includes('tiktok.com') || host.includes('vm.tiktok.com')) {
-        return 'tiktok';
-      }
-      if (
-        host.includes('youtube.com') ||
-        host.includes('youtu.be') ||
-        host.includes('youtube-nocookie.com')
-      ) {
-        return 'youtube';
-      }
-      if (host.includes('twitter.com') || host.includes('x.com')) {
-        return 'twitter';
-      }
-
-      return 'unknown';
-    } catch {
-      throw new InvalidUrlError(`Invalid URL: ${url}`);
     }
   }
 
-  async getEngineStatus(): Promise<
-    Array<{ name: string; available: boolean; platforms: Platform[] }>
-  > {
-    const statuses = await Promise.all(
+  /** Makes every download fail from now on, those in progress included. */
+  stop(): void {
+    this.stopping = new DownloaderError(ErrorCode.OVERLOADED, 'The server is stopping');
+    for (const { controller } of this.jobs.values()) controller.abort(this.stopping);
+  }
+
+  getEngineStatus(): Promise<EngineStatus[]> {
+    return Promise.all(
       this.engines.map(async (engine) => ({
         name: engine.name,
         available: await engine.isAvailable(),
         platforms: engine.supportedPlatforms,
       }))
     );
-    return statuses;
   }
+
+  private async run(request: DownloadRequest, signal: AbortSignal): Promise<OrchestratorResult> {
+    const attempts: EngineAttempt[] = [];
+
+    // Every failure moves on to the next engine: each one covers cases the other cannot
+    // (Cobalt has no cookies, yt-dlp has no photos), so none of them settles the matter.
+    for (const engine of this.engines) {
+      const startTime = Date.now();
+      try {
+        if (!(await engine.isAvailable())) {
+          throw new DownloaderError(ErrorCode.ENGINE_UNAVAILABLE, 'Engine unavailable');
+        }
+        const data = await engine.download(request, signal);
+        attempts.push({ engine: engine.name, durationMs: Date.now() - startTime });
+        return { success: true, data, engine: engine.name, attempts };
+      } catch (cause) {
+        signal.throwIfAborted();
+        const error =
+          cause instanceof DownloaderError
+            ? cause
+            : new DownloaderError(ErrorCode.DOWNLOAD_FAILED, String(cause), { cause });
+        const durationMs = Date.now() - startTime;
+        attempts.push({ engine: engine.name, error, durationMs });
+        logger.warn(
+          { engine: engine.name, code: error.code, detail: error.message, durationMs },
+          'Engine failed'
+        );
+      }
+    }
+
+    const errors = attempts.flatMap(({ error }) => error ?? []);
+    let error = mostSpecificError(errors);
+    // Only Cobalt reads photos. If it failed for a passing reason, that yt-dlp found nothing
+    // does not mean that there is nothing.
+    const foundNothing =
+      error.code === ErrorCode.INVALID_URL || error.code === ErrorCode.CONTENT_NOT_FOUND;
+    if (foundNothing && PHOTO_PLATFORMS.includes(detectPlatform(request.url))) {
+      error = errors.find(({ code }) => ERROR_INFO[code].retryable) ?? error;
+    }
+    return { success: false, error, attempts };
+  }
+}
+
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason as Error);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }

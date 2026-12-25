@@ -2,68 +2,40 @@ export type Platform = 'instagram' | 'tiktok' | 'youtube' | 'twitter' | 'unknown
 
 export type MediaType = 'video' | 'audio' | 'image';
 
-export interface DownloadResult {
+export type Quality = 'best' | 'medium' | 'low';
+
+export interface MediaItem {
   url: string;
   type: MediaType;
+  thumbnail?: string;
+}
+
+export interface DownloadResult extends MediaItem {
   filename: string;
-  buffer?: Buffer;
   size?: number;
   duration?: number;
-  thumbnail?: string;
+  /** Headers the caller must send when fetching `url`; without them the host answers 403. */
+  headers?: Record<string, string>;
+  /** Every file of a carousel or slideshow. `url` is one of them. */
+  items?: MediaItem[];
 }
 
 export interface DownloadRequest {
   url: string;
-  quality?: 'best' | 'medium' | 'low';
-  audioOnly?: boolean;
-}
-
-export interface EngineResponse {
-  success: boolean;
-  data?: DownloadResult;
-  error?: string;
-  retryable: boolean;
+  quality: Quality;
+  audioOnly: boolean;
 }
 
 export interface DownloadEngine {
-  name: string;
-  supportedPlatforms: Platform[];
-  download(request: DownloadRequest): Promise<EngineResponse>;
+  readonly name: string;
+  readonly supportedPlatforms: Platform[];
+  /** Resolves with a usable result or rejects with a DownloaderError. */
+  download(request: DownloadRequest, signal?: AbortSignal): Promise<DownloadResult>;
   isAvailable(): Promise<boolean>;
 }
 
-export interface CobaltApiResponse {
-  status: 'tunnel' | 'redirect' | 'picker' | 'error';
-  url?: string;
-  urls?: Array<{ url: string; type: string }>;
-  filename?: string;
-  error?: string;
-}
-
-export interface YtDlpJsonOutput {
-  id: string;
-  title: string;
-  url?: string;
-  urls?: string;
-  ext: string;
-  duration?: number;
-  thumbnail?: string;
-  filesize?: number;
-  filename?: string;
-  _type?: string;
-  entries?: YtDlpJsonOutput[];
-}
-
-export interface OrchestratorResult {
-  success: boolean;
-  data?: DownloadResult;
-  engine: string;
-  attempts: EngineAttempt[];
-}
-
-export interface EngineAttempt {
-  engine: string;
-  success: boolean;
-  error?: string;
-  durationMs: number;
+export interface EngineStatus {
+  name: string;
+  available: boolean;
+  platforms: Platform[];
 }

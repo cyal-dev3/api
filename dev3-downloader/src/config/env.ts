@@ -4,12 +4,20 @@ import { config } from 'dotenv';
 config();
 
 const envSchema = z.object({
-  PORT: z.coerce.number().default(3000),
+  PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   HOST: z.string().default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
-  COBALT_URL: z.string().url().default('http://cobalt:9000'),
-  YTDLP_PATH: z.string().default('/usr/local/bin/yt-dlp'),
-  COOKIES_PATH: z.string().default('/app/cookies/cookies.txt'),
+  COBALT_URL: z
+    .string()
+    .url()
+    .regex(/^https?:\/\//i, 'must start with http:// or https://')
+    .default('http://cobalt:9000')
+    .transform((url) => url.replace(/\/+$/, '')),
+  COBALT_API_KEY: z.string().optional(),
+  YTDLP_PATH: z.string().min(1).default('yt-dlp'),
+  YTDLP_CONCURRENCY: z.coerce.number().int().min(1).default(4),
+  YTDLP_QUEUE: z.coerce.number().int().min(0).default(50),
+  COOKIES_PATH: z.string().default('cookies/cookies.txt'),
   REDIS_URL: z.string().default('redis://redis:6379'),
 });
 

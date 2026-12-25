@@ -1,8 +1,10 @@
 import pino from 'pino';
 import { env } from '../config/env.js';
 
+const LEVELS = { development: 'debug', production: 'info', test: 'silent' } as const;
+
 export const logger = pino({
-  level: env.NODE_ENV === 'production' ? 'info' : 'debug',
+  level: LEVELS[env.NODE_ENV],
   transport:
     env.NODE_ENV === 'development'
       ? {

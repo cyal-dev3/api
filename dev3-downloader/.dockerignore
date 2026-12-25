@@ -5,6 +5,7 @@ dist
 *.md
 .env*
 !.env.example
-cookies/*.txt
+cookies/*
 *.log
 .DS_Store
+tests

@@ -1,208 +1,262 @@
 import { execa } from 'execa';
-import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type {
   DownloadEngine,
   DownloadRequest,
-  EngineResponse,
+  DownloadResult,
   Platform,
-  YtDlpJsonOutput,
 } from '../types/index.js';
 import { env } from '../config/env.js';
+import { Availability } from '../core/availability.js';
+import { DownloaderError, ErrorCode } from '../core/errors.js';
+import { Limiter } from '../core/limiter.js';
+import { resolveRedirects } from '../core/url.js';
 import { createChildLogger } from '../utils/logger.js';
-import {
-  NetworkError,
-  ContentPrivateError,
-  ContentDeletedError,
-  ContentNotFoundError,
-  EngineUnavailableError,
-  parseErrorMessage,
-  ErrorCode,
-} from '../core/errors.js';
 
 const logger = createChildLogger('ytdlp-engine');
 
+const TIMEOUT_MS = 60_000;
+
+/** First release with --js-runtimes; older ones reject the unknown option. */
+const JS_RUNTIMES_VERSION = '2025.11.12';
+
+interface YtDlpOutput {
+  id: string;
+  title?: string;
+  url?: string;
+  ext?: string;
+  protocol?: string;
+  vcodec?: string | null;
+  duration?: number;
+  thumbnail?: string;
+  filesize?: number;
+  cookies?: string;
+  http_headers?: Record<string, string>;
+}
+
+/**
+ * The sites that Cobalt covers too. This is a security limit: many of yt-dlp's 1700 extractors
+ * fetch an address taken from the link (generic, or bluesky with "did:web:<host>"), which would
+ * let callers reach the private network. Before adding one, check that its hosts are fixed.
+ * It also halves yt-dlp's start-up.
+ */
+const EXTRACTORS = [
+  ...['youtube.*', 'instagram.*', 'tiktok.*', 'vm.tiktok'],
+  ...['twitter.*', '-twitter:shortener'],
+  ...['facebook.*', 'reddit', 'vimeo.*', 'twitch.*', 'pinterest.*', 'soundcloud.*'],
+  ...['dailymotion.*', 'streamable', 'tumblr', 'snapchat.*', 'bilibili.*', 'loom.*'],
+  ...['newgrounds.*', 'odnoklassniki', 'vk', 'vk:.*', 'rutube.*', 'xiaohongshu'],
+].join(',');
+
+// The first match wins. Rate limits go first because yt-dlp words them as login problems.
+const ERROR_PATTERNS: Array<[RegExp, ErrorCode]> = [
+  [/not a bot|rate.?limit|too many requests|http error 429/i, ErrorCode.RATE_LIMITED],
+  [
+    /private|log ?in(to)?\b|sign in|registered users|members.only|age.restricted|requires authentication|not authorized|restricted video|content is unreachable/i,
+    ErrorCode.CONTENT_PRIVATE,
+  ],
+  [/removed|deleted|terminated|no longer available/i, ErrorCode.CONTENT_DELETED],
+  // yt-dlp also words this one as "Video unavailable", but the video exists.
+  [/in your country|from your location|geo.?restrict/i, ErrorCode.DOWNLOAD_FAILED],
+  [
+    /http error 404|not found|does not exist|no video (?!formats)|(video|post|tweet|content) (is )?(unavailable|not available)/i,
+    ErrorCode.CONTENT_NOT_FOUND,
+  ],
+  [/unsupported url|no suitable extractor/i, ErrorCode.INVALID_URL],
+  [
+    /timed out|failed to resolve|name resolution|connection (reset|refused|aborted)|http error 5\d\d/i,
+    ErrorCode.NETWORK_ERROR,
+  ],
+];
+
 export class YtDlpEngine implements DownloadEngine {
   public readonly name = 'yt-dlp';
-  public readonly supportedPlatforms: Platform[] = [
-    'instagram',
-    'tiktok',
-    'youtube',
-    'twitter',
-  ];
+  public readonly supportedPlatforms: Platform[] = ['instagram', 'tiktok', 'youtube', 'twitter'];
 
-  private readonly ytdlpPath: string;
-  private readonly cookiesPath: string;
+  private readonly availability = new Availability(() => this.probe(), 300_000, 15_000);
+  private readonly limiter = new Limiter(env.YTDLP_CONCURRENCY, env.YTDLP_QUEUE);
+  private hasJsRuntimes = true;
 
-  constructor(ytdlpPath?: string, cookiesPath?: string) {
-    this.ytdlpPath = ytdlpPath ?? env.YTDLP_PATH;
-    this.cookiesPath = cookiesPath ?? env.COOKIES_PATH;
+  constructor(
+    private readonly ytdlpPath: string = env.YTDLP_PATH,
+    private readonly cookiesPath: string = env.COOKIES_PATH
+  ) {}
+
+  isAvailable(): Promise<boolean> {
+    return this.availability.get();
   }
 
-  async isAvailable(): Promise<boolean> {
-    try {
-      const { stdout } = await execa(this.ytdlpPath, ['--version'], {
-        timeout: 5000,
-      });
-      logger.debug({ version: stdout.trim() }, 'yt-dlp version');
-      return true;
-    } catch {
-      logger.warn('yt-dlp binary not available');
+  async download(request: DownloadRequest, signal?: AbortSignal): Promise<DownloadResult> {
+    const url = await resolveRedirects(request.url, signal);
+    const output = await this.limiter.run(() => this.extract(url, request, signal), signal);
+    return toResult(output);
+  }
+
+  private async probe(): Promise<boolean> {
+    const { stdout, failed, timedOut, shortMessage } = await execa(this.ytdlpPath, ['--version'], {
+      timeout: 5000,
+      reject: false,
+    });
+    // A slow answer means a busy machine, not a missing binary.
+    if (timedOut) return true;
+    if (failed) {
+      logger.warn({ detail: shortMessage }, 'yt-dlp not available');
       return false;
     }
+    this.hasJsRuntimes = stdout.trim() >= JS_RUNTIMES_VERSION;
+    logger.info({ version: stdout.trim() }, 'yt-dlp available');
+    return true;
   }
 
-  async download(request: DownloadRequest): Promise<EngineResponse> {
-    logger.info({ url: request.url }, 'Starting yt-dlp download');
-
-    const args = this.buildArgs(request);
-
+  private async extract(
+    url: string,
+    request: DownloadRequest,
+    signal?: AbortSignal
+  ): Promise<YtDlpOutput & { url: string }> {
+    const cookies = await this.copyCookies();
     try {
-      const { stdout, stderr } = await execa(this.ytdlpPath, args, {
-        timeout: 120000,
+      const args = this.buildArgs(url, request, cookies?.file);
+      const result = await execa(this.ytdlpPath, args, {
+        timeout: TIMEOUT_MS,
+        cancelSignal: signal,
         reject: false,
       });
 
-      if (stderr && this.isErrorOutput(stderr)) {
-        return this.handleYtDlpError(stderr);
+      // Output first: yt-dlp exits with an error after a good extraction for several reasons,
+      // --max-downloads (101) being the usual one.
+      const output = parseOutput(result.stdout);
+      if (output) return output;
+
+      signal?.throwIfAborted();
+      if (result.timedOut) {
+        throw new DownloaderError(ErrorCode.NETWORK_ERROR, 'yt-dlp timed out');
       }
-
-      const jsonOutput = this.parseJsonOutput(stdout);
-      if (!jsonOutput) {
-        return {
-          success: false,
-          error: 'Failed to parse yt-dlp output',
-          retryable: false,
-        };
+      if (result.code === 'ENOENT' || result.code === 'EACCES') {
+        this.availability.invalidate();
+        throw new DownloaderError(ErrorCode.ENGINE_UNAVAILABLE, `yt-dlp: ${result.code}`);
       }
-
-      const mediaUrl = this.extractMediaUrl(jsonOutput);
-      if (!mediaUrl) {
-        return {
-          success: false,
-          error: 'No media URL found in yt-dlp output',
-          retryable: false,
-        };
-      }
-
-      const filename = this.generateFilename(jsonOutput, request);
-
-      logger.info({ filename, title: jsonOutput.title }, 'yt-dlp download successful');
-
-      return {
-        success: true,
-        data: {
-          url: mediaUrl,
-          type: request.audioOnly ? 'audio' : 'video',
-          filename,
-          duration: jsonOutput.duration,
-          thumbnail: jsonOutput.thumbnail,
-          size: jsonOutput.filesize,
-        },
-        retryable: false,
-      };
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
-      logger.error({ error: errorMessage }, 'yt-dlp execution failed');
-
-      if (errorMessage.includes('ENOENT')) {
-        throw new EngineUnavailableError('yt-dlp binary not found', this.name);
-      }
-
-      return {
-        success: false,
-        error: errorMessage,
-        retryable: true,
-      };
+      throw parseError(result.stderr);
+    } finally {
+      await cookies?.remove();
     }
   }
 
-  private buildArgs(request: DownloadRequest): string[] {
-    const args: string[] = [
+  /**
+   * yt-dlp rewrites its cookies file on exit: it crashes if the file is read-only, and
+   * parallel runs sharing it lose cookies. Each run gets its own copy.
+   */
+  private async copyCookies() {
+    let content: Buffer;
+    try {
+      content = await readFile(this.cookiesPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        logger.warn({ err: error }, 'Cookies file ignored');
+      }
+      return undefined;
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'ytdlp-'));
+    const file = join(dir, 'cookies.txt');
+    await writeFile(file, content, { mode: 0o600 });
+    return { file, remove: () => rm(dir, { recursive: true, force: true }) };
+  }
+
+  private buildArgs(url: string, request: DownloadRequest, cookiesFile?: string): string[] {
+    const args = [
+      '--ignore-config',
       '--dump-json',
-      '--no-download',
       '--no-warnings',
       '--no-playlist',
+      // Only one item is used: stop at the first of the list that works.
       '--ignore-errors',
+      ...['--playlist-items', '1:5'],
+      ...['--max-downloads', '1'],
+      ...['--socket-timeout', '15'],
+      ...['--ies', EXTRACTORS],
     ];
 
-    if (existsSync(this.cookiesPath)) {
-      args.push('--cookies', this.cookiesPath);
-      logger.debug('Using cookies file');
-    }
+    if (cookiesFile) args.push('--cookies', cookiesFile);
 
+    // "b" is a single file with video and audio; "res" is the smaller side, so it also works
+    // for vertical video, and it only sorts, so there is always a match.
     if (request.audioOnly) {
-      args.push('-f', 'bestaudio');
+      args.push('-f', 'ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]/ba');
+      args.push('-S', 'res:360');
     } else {
-      const formatMap: Record<string, string> = {
-        best: 'bestvideo+bestaudio/best',
-        medium: 'bestvideo[height<=720]+bestaudio/best[height<=720]',
-        low: 'bestvideo[height<=480]+bestaudio/best[height<=480]',
-      };
-      args.push('-f', formatMap[request.quality ?? 'best']);
+      args.push('-f', 'b[protocol^=http]/b');
+      if (request.quality === 'medium') args.push('-S', 'res:720');
+      if (request.quality === 'low') args.push('-S', 'res:480');
     }
 
-    args.push(request.url);
+    // YouTube has a JavaScript challenge that guards its single-file video and, with a
+    // session, everything. Solving it takes over a second, so it is skipped when not needed.
+    if (this.hasJsRuntimes && (!request.audioOnly || cookiesFile)) {
+      args.push('--js-runtimes', `node:${process.execPath}`);
+    }
 
-    return args;
+    return [...args, '--', url];
   }
+}
 
-  private parseJsonOutput(stdout: string): YtDlpJsonOutput | null {
+function parseOutput(stdout: string): (YtDlpOutput & { url: string }) | undefined {
+  for (const line of stdout.split('\n')) {
+    if (!line.startsWith('{')) continue;
     try {
-      const lines = stdout.trim().split('\n');
-      const jsonLine = lines.find((line) => line.startsWith('{'));
-      if (!jsonLine) return null;
-      return JSON.parse(jsonLine) as YtDlpJsonOutput;
+      const output = JSON.parse(line) as YtDlpOutput;
+      if (output.url) return { ...output, url: output.url };
     } catch {
-      logger.error('Failed to parse yt-dlp JSON output');
-      return null;
+      // A run that was cut short can leave half a line.
     }
   }
+  return undefined;
+}
 
-  private extractMediaUrl(output: YtDlpJsonOutput): string | undefined {
-    if (output._type === 'playlist' && output.entries?.length) {
-      return output.entries[0]?.url ?? output.entries[0]?.urls;
-    }
-    return output.url ?? output.urls;
-  }
+function parseError(stderr: string): DownloaderError {
+  // Warnings can quote lines of the cookies file.
+  const lines = stderr.split('\n').filter((line) => line.trim() && !line.startsWith('WARNING:'));
+  const detail = lines.slice(-3).join('\n').slice(0, 500);
 
-  private isErrorOutput(stderr: string): boolean {
-    const errorIndicators = ['ERROR', 'error:', 'failed', 'Unable to'];
-    return errorIndicators.some((indicator) =>
-      stderr.toLowerCase().includes(indicator.toLowerCase())
-    );
-  }
+  // IDs and links can contain any word, "404" included.
+  const text = (lines.findLast((line) => line.startsWith('ERROR:')) ?? '')
+    .replace(/\[[^\]]+\] [^\s:]+:/, '')
+    .replace(/https?:\/\/\S+/g, '');
+  const code =
+    ERROR_PATTERNS.find(([pattern]) => pattern.test(text))?.[1] ?? ErrorCode.DOWNLOAD_FAILED;
 
-  private handleYtDlpError(stderr: string): EngineResponse {
-    const code = parseErrorMessage(stderr);
+  return new DownloaderError(code, detail || 'yt-dlp returned no media');
+}
 
-    switch (code) {
-      case ErrorCode.CONTENT_PRIVATE:
-        throw new ContentPrivateError(stderr, this.name);
-      case ErrorCode.CONTENT_DELETED:
-        throw new ContentDeletedError(stderr, this.name);
-      case ErrorCode.CONTENT_NOT_FOUND:
-        throw new ContentNotFoundError(stderr, this.name);
-      case ErrorCode.NETWORK_ERROR:
-        throw new NetworkError(stderr, this.name);
-      default:
-        return {
-          success: false,
-          error: stderr,
-          retryable: false,
-        };
-    }
-  }
+function toResult(output: YtDlpOutput & { url: string }): DownloadResult {
+  const extension = output.protocol?.startsWith('m3u8') ? 'm3u8' : (output.ext ?? 'mp4');
+  return {
+    url: output.url,
+    type: output.vcodec === 'none' ? 'audio' : 'video',
+    filename: `${sanitizeFilename(output.title || output.id)}.${extension}`,
+    size: output.filesize ?? undefined,
+    duration: output.duration ?? undefined,
+    thumbnail: output.thumbnail ?? undefined,
+    headers: requiredHeaders(output),
+  };
+}
 
-  private generateFilename(output: YtDlpJsonOutput, request: DownloadRequest): string {
-    const title = this.sanitizeFilename(output.title || output.id);
-    const ext = request.audioOnly ? 'mp3' : output.ext || 'mp4';
-    return `${title}.${ext}`;
-  }
+/**
+ * TikTok ties its URLs to a cookie it hands out with the page. No other cookie is passed on:
+ * the rest may belong to the session in COOKIES_PATH.
+ */
+function requiredHeaders({ cookies, http_headers }: YtDlpOutput) {
+  const token = cookies?.match(/(?:^|; )tt_chain_token="?([^";]+)/)?.[1];
+  if (!token) return undefined;
+  return {
+    ...(http_headers?.['User-Agent'] && { 'User-Agent': http_headers['User-Agent'] }),
+    ...(http_headers?.Referer && { Referer: http_headers.Referer }),
+    Cookie: `tt_chain_token=${token}`,
+  };
+}
 
-  private sanitizeFilename(name: string): string {
-    return name
-      .replace(/[<>:"/\\|?*]/g, '_')
-      .replace(/\s+/g, '_')
-      .substring(0, 200);
-  }
+function sanitizeFilename(name: string): string {
+  const clean = name.replace(/[<>:"/\\|?*\p{Cc}]/gu, '_').replace(/\s+/g, '_');
+  // By code point, so that an emoji is not cut in half.
+  return [...clean].slice(0, 100).join('');
 }

@@ -8,27 +8,35 @@
     "dev": "tsx watch src/app.ts",
     "build": "tsc",
     "start": "node dist/app.js",
-    "lint": "eslint src/**/*.ts"
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "test": "NODE_ENV=test tsx --test tests/*.test.ts"
   },
-  "keywords": ["downloader", "social-media", "fastify", "yt-dlp", "cobalt"],
+  "keywords": [
+    "downloader",
+    "social-media",
+    "fastify",
+    "yt-dlp",
+    "cobalt"
+  ],
   "license": "MIT",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {
-    "fastify": "^5.0.0",
-    "zod": "^3.23.8",
-    "execa": "^9.5.1",
     "dotenv": "^16.4.5",
+    "execa": "^9.5.1",
+    "fastify": "^5.12.10",
     "pino": "^9.5.0",
-    "pino-pretty": "^11.3.0"
+    "pino-pretty": "^11.3.0",
+    "zod": "^3.23.8"
   },
   "devDependencies": {
-    "typescript": "^5.6.3",
     "@types/node": "^22.9.0",
-    "tsx": "^4.19.2",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
     "eslint": "^9.14.0",
-    "@typescript-eslint/eslint-plugin": "^8.13.0",
-    "@typescript-eslint/parser": "^8.13.0"
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3"
   }
 }

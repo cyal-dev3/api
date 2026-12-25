@@ -3,7 +3,11 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
+      args:
+        YTDLP_VERSION: ${YTDLP_VERSION:-2026.12.12}
     container_name: dev3-api
+    # Reaps the processes that yt-dlp leaves behind when it is cancelled.
+    init: true
     ports:
       - "3000:3000"
     environment:
@@ -11,45 +15,63 @@ services:
       - PORT=3000
       - HOST=0.0.0.0
       - COBALT_URL=http://cobalt:9000
-      - YTDLP_PATH=/usr/local/bin/yt-dlp
+      - COBALT_API_KEY=${COBALT_API_KEY:-}
+      - YTDLP_PATH=yt-dlp
+      - YTDLP_CONCURRENCY=${YTDLP_CONCURRENCY:-4}
+      - YTDLP_QUEUE=${YTDLP_QUEUE:-50}
       - COOKIES_PATH=/app/cookies/cookies.txt
       - REDIS_URL=redis://redis:6379
     volumes:
       - ./cookies:/app/cookies:ro
     depends_on:
       - cobalt
-      - redis
     restart: unless-stopped
+    # Room for YTDLP_CONCURRENCY=4: each YouTube extraction peaks at about 310 MB.
+    mem_limit: 1536m
+    pids_limit: 256
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - downloader-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
 
   cobalt:
-    image: ghcr.io/imputnet/cobalt:latest
+    image: ghcr.io/imputnet/cobalt:11
     container_name: dev3-cobalt
+    init: true
+    read_only: true
     ports:
       - "9000:9000"
     environment:
       - API_PORT=9000
-      - API_URL=http://cobalt:9000
+      # Cobalt builds its download links with this address: clients must be able to reach it.
+      - API_URL=${COBALT_PUBLIC_URL:-http://localhost:9000}
+      # Its defaults (20 and 40 per minute and IP) are for the public; here the API is one client.
+      - RATELIMIT_MAX=${COBALT_RATELIMIT_MAX:-300}
+      - TUNNEL_RATELIMIT_MAX=${COBALT_RATELIMIT_MAX:-300}
+      # Seconds that a link lasts. The default is 90.
+      - TUNNEL_LIFESPAN=${COBALT_TUNNEL_LIFESPAN:-600}
     restart: unless-stopped
     networks:
       - downloader-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9000/"]
       interval: 30s
-      timeout: 10s
+      timeout: 5s
       retries: 3
 
+  # Nothing uses it yet. Start it with: docker compose --profile redis up -d
   redis:
     image: redis:alpine
     container_name: dev3-redis
-    ports:
-      - "6379:6379"
+    profiles:
+      - redis
     volumes:
       - redis-data:/data
     restart: unless-stopped

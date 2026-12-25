@@ -1,46 +1,37 @@
-# Build stage
-FROM node:20-alpine AS builder
-
+FROM node:24-alpine AS base
 WORKDIR /app
 
-# Install build dependencies
-RUN apk add --no-cache python3 make g++
-
+FROM base AS builder
 COPY package*.json ./
 RUN npm ci
-
 COPY tsconfig.json ./
 COPY src ./src
-
 RUN npm run build
 
-# Production stage
-FROM node:20-alpine AS production
-
-WORKDIR /app
-
-# Install runtime dependencies: python3, ffmpeg, yt-dlp, curl (for healthcheck)
-RUN apk add --no-cache \
-    python3 \
-    py3-pip \
-    ffmpeg \
-    curl \
-    && pip3 install --break-system-packages yt-dlp \
-    && rm -rf /var/cache/apk/*
-
-# Create non-root user
-RUN addgroup -g 1001 -S appgroup && \
-    adduser -S appuser -u 1001 -G appgroup
-
-# Copy built application
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules ./node_modules
+FROM base AS deps
 COPY package*.json ./
+RUN npm ci --omit=dev
 
-# Create cookies directory
-RUN mkdir -p /app/cookies && chown -R appuser:appgroup /app
+# yt-dlp goes stale quickly: sites change and old versions stop working. Raise this often.
+# The "default" extra brings the YouTube challenge solver, which runs on this image's Node.
+FROM base AS ytdlp
+ARG YTDLP_VERSION=2026.12.12
+RUN apk add --no-cache python3 \
+    && python3 -m venv /opt/yt-dlp \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]==${YTDLP_VERSION}"
 
-USER appuser
+# What changes most goes last, so a code change only rebuilds the final layer.
+FROM base AS production
+ENV NODE_ENV=production
+RUN apk add --no-cache python3 \
+    && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp \
+    && mkdir cookies
+COPY --from=ytdlp /opt/yt-dlp /opt/yt-dlp
+COPY --from=deps /app/node_modules ./node_modules
+COPY package.json ./
+COPY --from=builder /app/dist ./dist
+
+USER node
 
 EXPOSE 3000
 
