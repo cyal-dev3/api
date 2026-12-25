@@ -192,7 +192,10 @@ async function serverWithFile(answer: RequestListener, filename = 'v.mp4') {
   const host = createServer(answer);
   await new Promise<void>((resolve) => host.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${(host.address() as AddressInfo).port}/`;
-  const app = serverWith(async () => ({ url, type: 'video' as const, filename, relay: {} }));
+  const app = serverWith(async ({ quality }) => {
+    if (quality === 'low') await sleep(300);
+    return { url, type: 'video' as const, filename, relay: {} };
+  });
   const address = await app.listen({ port: 0, host: '127.0.0.1' });
   const response = await post(app, { url: URL_OK }, { host: new URL(address).host });
   const close = async () => {
@@ -241,10 +244,15 @@ test('requests that never got their turn give their slots back too', async (t) =
     else response.end('whole');
   });
   const { hostname, port, pathname } = new URL(link);
+  const body = JSON.stringify({ url: URL_OK, quality: 'low' });
+  const slow = [
+    ...['POST /v1/download HTTP/1.1', 'Host: x', 'Content-Type: application/json'],
+    ...[`Content-Length: ${body.length}`, '', body],
+  ].join('\r\n');
   const get = `GET ${pathname} HTTP/1.1\r\nHost: x\r\n\r\n`;
   for (let i = 0; i < 2; i++) {
-    // Both on one connection, which closes while the second waits for the first.
-    const socket = connect(Number(port), hostname, () => socket.write(get + get));
+    // Both on one connection, which closes while the file waits for the first answer.
+    const socket = connect(Number(port), hostname, () => socket.write(slow + get));
     await sleep(60);
     socket.destroy();
     await sleep(60);
