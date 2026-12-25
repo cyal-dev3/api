@@ -27,6 +27,9 @@ type CobaltResponse =
 
 const VIDEO_QUALITY: Record<Quality, string> = { best: 'max', medium: '720', low: '480' };
 
+/** In bytes. No video or audio is this small. */
+const SMALLEST_FILE = 1024;
+
 const EXTENSION: Record<MediaType, string> = { video: 'mp4', audio: 'mp3', image: 'jpg' };
 
 // Codes without their "error.api." prefix. "unavailable" and "fetch.empty" are left out on
@@ -63,7 +66,8 @@ export class CobaltEngine implements DownloadEngine {
     const result = this.toResult(response, request);
 
     // The rest are not worth the wait: their tunnels fail with a proper error status.
-    const canBeEmpty = request.audioOnly || detectPlatform(request.url) === 'youtube';
+    const canBeEmpty =
+      request.audioOnly || ['youtube', 'tiktok'].includes(detectPlatform(request.url));
     if (response.status === 'tunnel' && canBeEmpty) {
       await this.assertTunnelHasData(result.url, signal);
     }
@@ -150,17 +154,20 @@ export class CobaltEngine implements DownloadEngine {
           ? 'audio'
           : 'video';
       if (response.url && (!audioOnly || type === 'audio')) {
-        return { url: response.url, type, filename: response.filename ?? fallbackName(type) };
+        const filename = response.filename ?? fallbackName(type);
+        return { ...this.locate(response.url), type, filename };
       }
     } else if (response.status === 'picker' && audioOnly) {
       if (response.audio) {
         const filename = response.audioFilename ?? fallbackName('audio');
-        return { url: response.audio, type: 'audio', filename };
+        return { ...this.locate(response.audio), type: 'audio', filename };
       }
     } else if (response.status === 'picker') {
       // Cobalt leaves out the url of the photos whose format it does not know.
       const items = response.picker.flatMap(({ type, url, thumb }): MediaItem[] =>
-        url ? [{ url, type: type === 'photo' ? 'image' : 'video', thumbnail: thumb }] : []
+        url
+          ? [{ ...this.locate(url), type: type === 'photo' ? 'image' : 'video', thumbnail: thumb }]
+          : []
       );
       const main = items.find(({ type }) => type === 'video') ?? items[0];
       if (main) return { ...main, filename: fallbackName(main.type), items };
@@ -172,23 +179,31 @@ export class CobaltEngine implements DownloadEngine {
     );
   }
 
+  /** Cobalt's tunnels are for this API only, at the address it already uses for Cobalt. */
+  private locate(url: string): Pick<MediaItem, 'url' | 'relay'> {
+    const { pathname, search, searchParams } = new URL(url);
+    if (pathname !== '/tunnel' || !searchParams.has('sig')) return { url };
+    return { url: `${new URL(this.baseUrl).origin}${pathname}${search}`, relay: {} };
+  }
+
   /**
-   * When YouTube blocks Cobalt, or it cannot convert the audio (always, with TikTok on 11.7),
-   * the tunnel still answers 200, but with an empty body.
+   * When a platform blocks Cobalt, or it cannot convert the audio (always, with TikTok on
+   * 11.7), the tunnel still answers 200, but with nothing, or next to nothing, in it.
    */
   private async assertTunnelHasData(tunnelUrl: string, signal?: AbortSignal): Promise<void> {
-    // The public address of Cobalt may not be reachable from here; COBALT_URL is.
-    const { pathname, search } = new URL(tunnelUrl);
     let empty: boolean;
     try {
-      const response = await fetch(`${new URL(this.baseUrl).origin}${pathname}${search}`, {
-        signal: withTimeout(8000, signal),
-      });
-      const reader = response.body?.getReader();
-      const chunk = await reader?.read();
-      await reader?.cancel();
+      const response = await fetch(tunnelUrl, { signal: withTimeout(8000, signal) });
+      let size = 0;
+      if (response.ok && response.body) {
+        // Leaving the loop cancels the rest of the download.
+        for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+          size += chunk.length;
+          if (size >= SMALLEST_FILE) break;
+        }
+      }
       // 429 is Cobalt's limit on this server, not a problem with the file.
-      empty = response.status !== 429 && (!response.ok || !chunk?.value);
+      empty = response.status !== 429 && size < SMALLEST_FILE;
     } catch {
       signal?.throwIfAborted();
       return; // Slow is not the same as empty.

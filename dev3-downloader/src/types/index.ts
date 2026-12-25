@@ -5,18 +5,27 @@ export type MediaType = 'video' | 'audio' | 'image';
 
 export type Quality = 'best' | 'medium' | 'low';
 
+/** How this API has to fetch a file that its clients cannot open by themselves. */
+export interface RelayOptions {
+  headers?: Record<string, string>;
+  /** The audio, when the platform keeps it apart from the video. */
+  audioUrl?: string;
+  /** The host slows down those who ask for the whole file at once. */
+  chunked?: boolean;
+}
+
 export interface MediaItem {
   url: string;
   type: MediaType;
   thumbnail?: string;
+  /** Its presence means that clients get a link to this API instead of `url`. */
+  relay?: RelayOptions;
 }
 
 export interface DownloadResult extends MediaItem {
   filename: string;
   size?: number;
   duration?: number;
-  /** Headers the caller must send when fetching `url`; without them the host answers 403. */
-  headers?: Record<string, string>;
   /** Every file of a carousel or slideshow. `url` is one of them. */
   items?: MediaItem[];
 }

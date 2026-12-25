@@ -8,6 +8,12 @@ const envSchema = z.object({
   HOST: z.string().default('0.0.0.0'),
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
   API_KEY: z.union([z.literal(''), z.string().min(16)]).optional(),
+  PUBLIC_URL: z
+    .union([z.literal(''), z.string().url().regex(/^https?:\/\//i)])
+    .optional()
+    .transform((url) => url?.replace(/\/+$/, '')),
+  LINK_LIFESPAN: z.coerce.number().int().min(10).default(600),
+  MAX_TRANSFERS: z.coerce.number().int().min(1).default(20),
   COBALT_URL: z
     .string()
     .url()

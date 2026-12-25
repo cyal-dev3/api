@@ -2,6 +2,9 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyError, type FastifyReply, type FastifyRequest } from 'fastify';
 import { env } from './config/env.js';
 import { createDownloadHandler, createHealthHandler } from './controllers/download.controller.js';
+import { createFileHandler } from './controllers/file.controller.js';
+import { Limiter } from './core/limiter.js';
+import { Links } from './core/links.js';
 import { Orchestrator } from './core/orchestrator.js';
 import { logger } from './utils/logger.js';
 
@@ -18,6 +21,8 @@ export function buildServer(orchestrator = new Orchestrator(), apiKey = env.API_
       return typeof id === 'string' && /^[\w-]{1,64}$/.test(id) ? id : `req_${randomUUID()}`;
     },
   });
+
+  const links = new Links(env.LINK_LIFESPAN * 1000);
 
   app.addHook('onResponse', async (request, reply) => {
     logger.debug(
@@ -77,8 +82,15 @@ export function buildServer(orchestrator = new Orchestrator(), apiKey = env.API_
   app.post(
     '/v1/download',
     { onRequest: apiKey ? requireApiKey(apiKey) : [] },
-    createDownloadHandler(orchestrator)
+    createDownloadHandler(orchestrator, links)
   );
+
+  // No key: whoever has the link may open it, in a browser too.
+  app.route({
+    method: ['GET', 'HEAD'],
+    url: '/v1/file/:id/:name',
+    handler: createFileHandler(links, new Limiter(env.MAX_TRANSFERS, 0)),
+  });
 
   app.get('/', async () => ({
     name: 'dev3-downloader',

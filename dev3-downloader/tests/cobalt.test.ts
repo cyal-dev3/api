@@ -82,6 +82,7 @@ test('returns every item of a carousel and prefers a video as the main one', asy
   });
   const result = await engine.download(request);
   assert.equal(result.url, 'https://cdn/2');
+  assert.equal(result.relay, undefined);
   assert.match(result.filename, /^instagram_\d+\.mp4$/);
   assert.deepEqual(
     result.items?.map(({ type }) => type),
@@ -140,19 +141,24 @@ test('does not keep the body of an answer that is not JSON', async () => {
   });
 });
 
-test('checks that audio and YouTube tunnels have data, through the internal address', async () => {
+test('checks that the tunnels that can be empty have data, through the internal address', async () => {
   const youtube = { ...request, url: 'https://youtu.be/1' };
   const tunnel = (query: string, { url, audioOnly } = youtube) => {
     cobalt.answer(200, {
       status: 'tunnel',
-      url: `http://public.invalid/tunnel?${query}`,
+      url: `http://public.invalid/tunnel?sig=x&${query}`,
       filename: audioOnly ? 'a.mp3' : 'v.mp4',
     });
     return engine.download({ ...request, url, audioOnly });
   };
-  assert.match((await tunnel('size=10')).url, /^http:\/\/public\.invalid/);
+  const { url, relay } = await tunnel('size=2000');
+  assert.equal(url, `${cobalt.url}/tunnel?sig=x&size=2000`);
+  assert.deepEqual(relay, {});
   await assert.rejects(tunnel('size=0'), { code: ErrorCode.DOWNLOAD_FAILED });
-  await assert.rejects(tunnel('size=9&status=404'), { code: ErrorCode.DOWNLOAD_FAILED });
+  await assert.rejects(tunnel('size=2000&status=404'), { code: ErrorCode.DOWNLOAD_FAILED });
+  // What TikTok sends when it does not want to: a compressed nothing.
+  const tiktok = { ...request, url: 'https://www.tiktok.com/@a/video/1' };
+  await assert.rejects(tunnel('size=20', tiktok), { code: ErrorCode.DOWNLOAD_FAILED });
   await tunnel('size=0&status=429'); // Cobalt's own limit says nothing about the file.
 
   const audio = { ...request, audioOnly: true };

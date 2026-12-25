@@ -16,6 +16,8 @@ async function shutdown(signal: string) {
   if (stopping) return;
   stopping = true;
   logger.info({ signal }, 'Shutting down gracefully');
+  // Files being sent get this long to finish. Docker kills the process after 10 seconds.
+  setTimeout(() => process.exit(0), 8000).unref();
 
   try {
     await app.close();

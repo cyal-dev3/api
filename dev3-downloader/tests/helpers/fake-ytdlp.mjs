@@ -36,9 +36,26 @@ switch (scenario) {
     break;
   case 'tiktok':
     print({
+      url: 'https://v16.tiktokcdn-us.com/v',
       cookies: 'msToken=SECRET; Domain=.tiktok.com; tt_chain_token="abc=="; Domain=.tiktok.com; Path=/',
       http_headers: { 'User-Agent': 'UA', Referer: 'https://www.tiktok.com/', Accept: '*/*' },
     });
+    break;
+  case 'split':
+    print({
+      url: undefined,
+      requested_formats: [
+        { url: 'https://r1.googlevideo.com/video' },
+        { url: 'https://r1.googlevideo.com/audio' },
+      ],
+    });
+    break;
+  case 'elsewhere':
+    print({ url: undefined, requested_formats: [{ url: 'https://10.0.0.1/' }, { url: 'x:y' }] });
+    break;
+  case 'needsjs':
+    if (!args.includes('--js-runtimes')) fail('ERROR: [youtube] x: Requested format is not available');
+    print();
     break;
   case 'audio':
     print({ ext: 'm4a', vcodec: 'none' });

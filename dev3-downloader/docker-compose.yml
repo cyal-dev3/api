@@ -3,8 +3,6 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
-      args:
-        YTDLP_VERSION: ${YTDLP_VERSION:-2026.12.12}
     container_name: dev3-api
     # Reaps the processes that yt-dlp leaves behind when it is cancelled.
     init: true
@@ -16,8 +14,10 @@ services:
       - PORT=3000
       - HOST=0.0.0.0
       - API_KEY=${API_KEY:-}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - LINK_LIFESPAN=${LINK_LIFESPAN:-600}
+      - MAX_TRANSFERS=${MAX_TRANSFERS:-20}
       - COBALT_URL=http://cobalt:9000
-      - COBALT_API_KEY=${COBALT_API_KEY:?set it in .env, see .env.example}
       - YTDLP_PATH=yt-dlp
       - YTDLP_CONCURRENCY=${YTDLP_CONCURRENCY:-4}
       - YTDLP_QUEUE=${YTDLP_QUEUE:-50}
@@ -28,8 +28,8 @@ services:
     depends_on:
       - cobalt
     restart: unless-stopped
-    # Room for YTDLP_CONCURRENCY=4: each YouTube extraction peaks at about 310 MB.
-    mem_limit: 1536m
+    # Room for YTDLP_CONCURRENCY=4, at up to 310 MB each, and for the files being sent.
+    mem_limit: 2g
     pids_limit: 256
     # The copies of the cookies go to /tmp: in memory, they never reach the disk.
     read_only: true
@@ -54,20 +54,15 @@ services:
     container_name: dev3-cobalt
     init: true
     read_only: true
-    # Has to be reachable by whoever downloads the files: see COBALT_PUBLIC_URL.
-    ports:
-      - "${COBALT_BIND:-127.0.0.1}:9000:9000"
+    # No ports: only the API talks to it, and serves its files.
     environment:
       - API_PORT=9000
-      # Cobalt builds its download links with this address: clients must be able to reach it.
-      - API_URL=${COBALT_PUBLIC_URL:-http://localhost:9000}
-      # The links are signed and need no key. Everything else does.
-      - API_AUTH_REQUIRED=1
-      - 'API_KEY_URL=data:application/json,{"${COBALT_API_KEY}":{"limit":"unlimited"}}'
-      # Downloads per minute and IP. The default, 40, is short for a proxy or a bot.
-      - TUNNEL_RATELIMIT_MAX=${COBALT_TUNNEL_RATELIMIT_MAX:-300}
-      # Seconds that a link lasts. The default is 90.
-      - TUNNEL_LIFESPAN=${COBALT_TUNNEL_LIFESPAN:-600}
+      - API_URL=http://cobalt:9000
+      # Its limits are per client, and the API is the only one.
+      - RATELIMIT_MAX=1000
+      - TUNNEL_RATELIMIT_MAX=1000
+      # Seconds that a file stays available. The API's links to it last as long.
+      - TUNNEL_LIFESPAN=${LINK_LIFESPAN:-600}
     restart: unless-stopped
     # Each download in progress may run an FFmpeg. No pids_limit: Cobalt crashes on reaching it.
     mem_limit: 2g

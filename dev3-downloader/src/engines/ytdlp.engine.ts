@@ -7,9 +7,11 @@ import type {
   DownloadRequest,
   DownloadResult,
   Platform,
+  RelayOptions,
 } from '../types/index.js';
 import { env } from '../config/env.js';
 import { Availability } from '../core/availability.js';
+import { startEgressProxy } from '../core/egress.js';
 import { DownloaderError, ErrorCode } from '../core/errors.js';
 import { Limiter } from '../core/limiter.js';
 import { detectPlatform, resolveRedirects } from '../core/url.js';
@@ -36,6 +38,8 @@ interface YtDlpOutput {
   filesize?: number;
   cookies?: string;
   http_headers?: Record<string, string>;
+  /** Video and audio, when the platform keeps them apart. */
+  requested_formats?: Array<{ url: string }>;
 }
 
 /**
@@ -43,6 +47,14 @@ interface YtDlpOutput {
  * link, which would let callers reach the private network. It also halves yt-dlp's start-up.
  */
 const EXTRACTORS = 'youtube.*,instagram.*,tiktok.*,vm.tiktok,twitter.*,-twitter:shortener';
+
+// Where the platforms keep their files. The API fetches some of them itself, and must not do it
+// with an address that the author of a post could have chosen.
+const MEDIA_HOSTS =
+  /(^|\.)(googlevideo\.com|tiktok\.com|tiktokcdn(-\w+)?\.com|tiktokv\.\w+|cdninstagram\.com|fbcdn\.net|twimg\.com)$/;
+
+const SINGLE_FILE = 'b[protocol^=http]';
+const SEPARATE_TRACKS = 'bv[vcodec^=avc1][protocol^=http]+ba[ext=m4a][protocol^=http]';
 
 // The first match wins. Rate limits go first because yt-dlp words them as login problems.
 const ERROR_PATTERNS: Array<[RegExp, ErrorCode]> = [
@@ -72,6 +84,7 @@ export class YtDlpEngine implements DownloadEngine {
   private readonly availability = new Availability(() => this.probe(), 300_000, 15_000);
   private readonly limiter = new Limiter(env.YTDLP_CONCURRENCY, env.YTDLP_QUEUE);
   private hasJsRuntimes = true;
+  private egressProxy?: Promise<string>;
 
   constructor(
     private readonly ytdlpPath: string = env.YTDLP_PATH,
@@ -87,7 +100,18 @@ export class YtDlpEngine implements DownloadEngine {
     if (!this.supportedPlatforms.includes(detectPlatform(url))) {
       throw new DownloaderError(ErrorCode.INVALID_URL, 'The link leads to another site');
     }
-    const output = await this.limiter.run(() => this.extract(url, request, signal), signal);
+    const extract = (options?: { js: boolean }) =>
+      this.limiter.run(() => this.extract(url, request, signal, options), signal);
+
+    const isYouTube = detectPlatform(url) === 'youtube';
+    const output = await extract().catch((error: unknown) => {
+      // Solving YouTube's JavaScript challenge gives more ways in, but takes twice as long.
+      const mayHelp =
+        error instanceof DownloaderError &&
+        [ErrorCode.DOWNLOAD_FAILED, ErrorCode.RATE_LIMITED].includes(error.code);
+      if (!isYouTube || !this.hasJsRuntimes || !mayHelp) throw error;
+      return extract({ js: true });
+    });
     return toResult(output);
   }
 
@@ -110,11 +134,14 @@ export class YtDlpEngine implements DownloadEngine {
   private async extract(
     url: string,
     request: DownloadRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    { js } = { js: false }
   ): Promise<YtDlpOutput & { url: string }> {
     const cookies = await this.copyCookies();
     try {
-      const args = this.buildArgs(url, request, cookies?.file);
+      this.egressProxy ??= startEgressProxy();
+      const args = this.buildArgs(url, request, cookies?.file, js);
+      args.unshift('--proxy', await this.egressProxy);
       const result = await execa(this.ytdlpPath, args, {
         timeout: TIMEOUT_MS,
         cancelSignal: signal,
@@ -160,7 +187,12 @@ export class YtDlpEngine implements DownloadEngine {
     return { file, remove: () => rm(dir, { recursive: true, force: true }) };
   }
 
-  private buildArgs(url: string, request: DownloadRequest, cookiesFile?: string): string[] {
+  private buildArgs(
+    url: string,
+    request: DownloadRequest,
+    cookiesFile: string | undefined,
+    js: boolean
+  ): string[] {
     const args = [
       '--ignore-config',
       '--dump-json',
@@ -178,20 +210,24 @@ export class YtDlpEngine implements DownloadEngine {
     // (history, watch later, likes), which any client could then read item by item.
     if (cookiesFile) args.push('--cookies', cookiesFile, '--flat-playlist');
 
-    // "b" is a single file with video and audio; "res" is the smaller side, so it also works
-    // for vertical video, and it only sorts, so there is always a match.
+    // "res" is the smaller side, so it also works for vertical video, and it only sorts, so
+    // there is always a match.
     if (request.audioOnly) {
       args.push('-f', 'ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]/ba');
       args.push('-S', 'res:360');
     } else {
-      args.push('-f', 'b[protocol^=http]/b');
+      // YouTube's single file is 360p at most.
+      const formats =
+        detectPlatform(url) === 'youtube'
+          ? [SEPARATE_TRACKS, SINGLE_FILE]
+          : [SINGLE_FILE, SEPARATE_TRACKS];
+      args.push('-f', [...formats, 'b'].join('/'));
       if (request.quality === 'medium') args.push('-S', 'res:720');
       if (request.quality === 'low') args.push('-S', 'res:480');
     }
 
-    // YouTube has a JavaScript challenge that guards its single-file video and, with a
-    // session, everything. Solving it takes over a second, so it is skipped when not needed.
-    if (this.hasJsRuntimes && (!request.audioOnly || cookiesFile)) {
+    // With a session, YouTube gives nothing without solving its challenge.
+    if (this.hasJsRuntimes && (js || cookiesFile)) {
       args.push('--js-runtimes', `node:${process.execPath}`);
     }
 
@@ -205,8 +241,9 @@ function parseOutput(stdout: string): (YtDlpOutput & { url: string }) | undefine
     if (!line.startsWith('{')) continue;
     try {
       const output = JSON.parse(line) as YtDlpOutput;
+      const url = output.url ?? output.requested_formats?.[0]?.url;
       if (output._type?.startsWith('url')) isList = true;
-      else if (output.url) return { ...output, url: output.url };
+      else if (url) return { ...output, url };
     } catch {
       // A run that was cut short can leave half a line.
     }
@@ -233,7 +270,25 @@ function parseError(stderr: string): DownloaderError {
 }
 
 function toResult(output: YtDlpOutput & { url: string }): DownloadResult {
-  const extension = output.protocol?.startsWith('m3u8') ? 'm3u8' : (output.ext ?? 'mp4');
+  const isPlaylist = output.protocol?.startsWith('m3u8');
+  const audioUrl = output.requested_formats?.[1]?.url;
+  const cookie = tiktokCookie(output);
+  // Not the site of the link: a post on X can lead to a video on YouTube.
+  const isYouTube = new URL(output.url).hostname.endsWith('.googlevideo.com');
+
+  let relay: RelayOptions | undefined;
+  // YouTube only gives its files to the address that asked for them.
+  if (!isPlaylist && (isYouTube || audioUrl || cookie)) {
+    for (const url of [output.url, audioUrl ?? output.url]) {
+      const { protocol, hostname } = new URL(url);
+      if (protocol !== 'https:' || !MEDIA_HOSTS.test(hostname)) {
+        throw new DownloaderError(ErrorCode.DOWNLOAD_FAILED, `Unexpected host: ${hostname}`);
+      }
+    }
+    relay = { headers: requestHeaders(output, cookie), audioUrl, chunked: isYouTube };
+  }
+
+  const extension = isPlaylist ? 'm3u8' : audioUrl ? 'mp4' : (output.ext ?? 'mp4');
   return {
     url: output.url,
     type: output.vcodec === 'none' ? 'audio' : 'video',
@@ -241,21 +296,24 @@ function toResult(output: YtDlpOutput & { url: string }): DownloadResult {
     size: output.filesize ?? undefined,
     duration: output.duration ?? undefined,
     thumbnail: output.thumbnail ?? undefined,
-    headers: requiredHeaders(output),
+    relay,
   };
 }
 
 /**
- * TikTok ties its URLs to a cookie it hands out with the page. No other cookie is passed on:
- * the rest may belong to the session in COOKIES_PATH.
+ * TikTok ties its URLs to a cookie it hands out with the page. No other cookie is used: the
+ * rest may belong to the session in COOKIES_PATH.
  */
-function requiredHeaders({ cookies, http_headers }: YtDlpOutput) {
+function tiktokCookie({ cookies }: YtDlpOutput): string | undefined {
   const token = cookies?.match(/(?:^|; )tt_chain_token="?([^";]+)/)?.[1];
-  if (!token) return undefined;
+  return token && `tt_chain_token=${token}`;
+}
+
+function requestHeaders({ http_headers }: YtDlpOutput, cookie?: string): Record<string, string> {
   return {
     ...(http_headers?.['User-Agent'] && { 'User-Agent': http_headers['User-Agent'] }),
     ...(http_headers?.Referer && { Referer: http_headers.Referer }),
-    Cookie: `tt_chain_token=${token}`,
+    ...(cookie && { Cookie: cookie }),
   };
 }
 

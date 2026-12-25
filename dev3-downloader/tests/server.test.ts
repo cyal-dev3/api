@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DownloaderError, ErrorCode } from '../src/core/errors.js';
@@ -131,6 +134,56 @@ test('failures carry the right status and never the detail of the engine', async
   const { error } = response.json<{ error: Record<string, unknown> }>();
   assert.equal(error.code, 'RATE_LIMITED');
   assert.equal(error.retryable, true);
+});
+
+test('gives links to itself for what clients cannot open, and serves them', async () => {
+  const host = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'video/mp4' });
+    response.end(`cookie ${request.headers.cookie}`);
+  });
+  await new Promise<void>((resolve) => host.listen(0, '127.0.0.1', resolve));
+  const hidden = `http://127.0.0.1:${(host.address() as AddressInfo).port}/hidden`;
+  const relay = { headers: { Cookie: 'token' } };
+  const app = serverWith(
+    async () => ({
+      ...{ url: hidden, type: 'video' as const, filename: 'a ñ "b".mp4', relay },
+      items: [
+        { url: hidden, type: 'video' as const, relay },
+        { url: 'https://cdn/2', type: 'image' as const },
+      ],
+    }),
+    true,
+    'a-long-enough-key'
+  );
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const response = await fetch(`${address}/v1/download`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer a-long-enough-key' },
+    body: JSON.stringify({ url: URL_OK }),
+  });
+  const text = await response.text();
+  assert.doesNotMatch(text, /hidden|token|relay/);
+  const { data } = JSON.parse(text) as { data: { url: string; items: Array<{ url: string }> } };
+  assert.ok(data.url.startsWith(`${address}/v1/file/`));
+  assert.equal(data.items[1]?.url, 'https://cdn/2');
+
+  // Without the key: having the link is enough.
+  const file = await fetch(data.url);
+  assert.equal(file.status, 200);
+  assert.equal(await file.text(), 'cookie token');
+  assert.equal(file.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(
+    file.headers.get('content-disposition'),
+    "attachment; filename*=UTF-8''a%20%C3%B1%20%22b%22.mp4"
+  );
+  assert.equal((await fetch(data.url, { method: 'HEAD' })).status, 200);
+  assert.equal((await fetch(data.items[0]?.url ?? '')).status, 200);
+  assert.equal((await fetch(`${address}/v1/file/${randomUUID()}/x`)).status, 404);
+
+  host.close();
+  host.closeAllConnections();
+  assert.equal((await fetch(data.url)).status, 502);
+  await app.close();
 });
 
 test('does not wait forever for a request that never ends', () => {

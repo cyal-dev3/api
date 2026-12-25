@@ -1,0 +1,3 @@
+# Sites change and old versions stop working: Dependabot proposes the new ones.
+# The "default" extra brings the YouTube challenge solver, which runs on the image's Node.
+yt-dlp[default]==2026.12.12

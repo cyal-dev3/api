@@ -39,7 +39,7 @@ test('succeeds with any exit code as long as there is output', async () => {
   const result = await engine.download(watch('ok'));
   assert.equal(result.url, 'https://cdn.example/v');
   assert.equal(result.filename, 'Title__a_b.mp4');
-  assert.equal(result.headers, undefined);
+  assert.equal(result.relay, undefined);
   await engine.download(watch('warned'));
 });
 
@@ -49,13 +49,27 @@ test('names the file after what it really is', async () => {
   assert.match((await engine.download(watch('hls'))).filename, /\.m3u8$/);
 });
 
-test('hands over the TikTok token its URL needs, and no other cookie', async () => {
-  const { headers } = await engine.download(watch('tiktok'));
-  assert.deepEqual(headers, {
+test('keeps the TikTok token that its URL needs, and no other cookie', async () => {
+  const { relay } = await engine.download(watch('tiktok'));
+  assert.deepEqual(relay?.headers, {
     'User-Agent': 'UA',
     Referer: 'https://www.tiktok.com/',
     Cookie: 'tt_chain_token=abc==',
   });
+});
+
+test('the API serves the files that only it can open, and only from known hosts', async () => {
+  const { url, filename, relay } = await engine.download(watch('split'));
+  assert.equal(url, 'https://r1.googlevideo.com/video');
+  assert.equal(relay?.audioUrl, 'https://r1.googlevideo.com/audio');
+  assert.equal(relay?.chunked, true);
+  assert.match(filename, /\.mp4$/);
+  await assert.rejects(engine.download(watch('elsewhere')), { code: ErrorCode.DOWNLOAD_FAILED });
+});
+
+test('everything that yt-dlp does goes through the egress proxy', async () => {
+  await engine.download(watch('ok'));
+  assert.match(option('--proxy') ?? '', /^http:\/\/127\.0\.0\.1:\d+$/);
 });
 
 test('classifies failures and keeps warnings out of the message', async () => {
@@ -102,23 +116,31 @@ test('only accepts and loads the main platforms', async (t) => {
 
 test('asks for a single file and stops at the first item of a list', async () => {
   await engine.download(watch('ok'));
-  assert.equal(option('-f'), 'b[protocol^=http]/b');
+  assert.match(option('-f') ?? '', /^bv\[vcodec\^=avc1\].*\/b$/);
   assert.equal(option('-S'), undefined);
   assert.equal(option('--playlist-items'), '1:5');
   assert.equal(option('--max-downloads'), '1');
   for (const flag of ['--ignore-config', '--ignore-errors', '--no-playlist']) {
     assert.ok(lastRun().args.includes(flag), flag);
   }
+  await engine.download(watch('ok', { url: 'https://x.com/a/status/1?v=ok' }));
+  assert.match(option('-f') ?? '', /^b\[/);
   await engine.download(watch('ok', { quality: 'medium' }));
   assert.equal(option('-S'), 'res:720');
   await engine.download(watch('ok', { audioOnly: true }));
   assert.match(option('-f') ?? '', /^ba\[ext=m4a\]/);
 });
 
-test('skips the JavaScript runtime for audio, unless there is a session', async () => {
+test('only uses the JavaScript runtime when YouTube fails without it, or with a session', async () => {
   await engine.download(watch('ok'));
+  assert.equal(option('--js-runtimes'), undefined);
+  await engine.download(watch('needsjs'));
   assert.equal(option('--js-runtimes'), `node:${process.execPath}`);
-  await engine.download(watch('ok', { audioOnly: true }));
+
+  // It would not change these.
+  await assert.rejects(engine.download(watch('private')));
+  assert.equal(option('--js-runtimes'), undefined);
+  await assert.rejects(engine.download(watch('format', { url: 'https://x.com/a/status/1?v=format' })));
   assert.equal(option('--js-runtimes'), undefined);
 
   const cookies = join(dir, 'session.txt');
@@ -144,7 +166,7 @@ test('does not pass --js-runtimes to a yt-dlp that would reject it', async () =>
   const old = new YtDlpEngine(FAKE, join(dir, 'none.txt'));
   assert.equal(await old.isAvailable(), true);
   delete process.env.FAKE_YTDLP_VERSION;
-  await old.download(watch('ok'));
+  await assert.rejects(old.download(watch('needsjs')));
   assert.equal(option('--js-runtimes'), undefined);
 });
 

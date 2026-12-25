@@ -1,8 +1,11 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { env } from '../config/env.js';
+import type { Links } from '../core/links.js';
 import type { EngineAttempt, Orchestrator } from '../core/orchestrator.js';
 import { DownloaderError, ERROR_INFO } from '../core/errors.js';
 import { detectPlatform } from '../core/url.js';
+import type { DownloadResult, MediaItem } from '../types/index.js';
 import { createChildLogger } from '../utils/logger.js';
 
 const logger = createChildLogger('download-controller');
@@ -24,7 +27,7 @@ const downloadBodySchema = z.object({
   audioOnly: z.boolean().optional().default(false),
 });
 
-export function createDownloadHandler(orchestrator: Orchestrator) {
+export function createDownloadHandler(orchestrator: Orchestrator, links: Links) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     const requestId = request.id;
     const startTime = Date.now();
@@ -68,7 +71,7 @@ export function createDownloadHandler(orchestrator: Orchestrator) {
         logger.info({ ...context, engine: result.engine, durationMs }, 'Download resolved');
         return reply.send({
           success: true,
-          data: result.data,
+          data: toPublic(result.data, links, env.PUBLIC_URL || `${request.protocol}://${request.host}`),
           meta: { engine: result.engine, requestId, durationMs },
         });
       }
@@ -94,6 +97,19 @@ export function createDownloadHandler(orchestrator: Orchestrator) {
       error: { code: error.code, message, retryable, attempts: attempts.map(describeAttempt) },
       meta: { requestId, durationMs },
     });
+  };
+}
+
+/** Replaces what clients cannot open by themselves with links to this API. */
+function toPublic({ items, ...file }: DownloadResult, links: Links, baseUrl: string) {
+  const publish = <T extends MediaItem>({ relay, ...item }: T, filename: string) => {
+    if (!relay) return item;
+    const id = links.add({ url: item.url, type: item.type, relay, filename });
+    return { ...item, url: `${baseUrl}/v1/file/${id}/${encodeURIComponent(filename)}` };
+  };
+  return {
+    ...publish(file, file.filename),
+    items: items?.map((item, index) => publish(item, `${index + 1}_${file.filename}`)),
   };
 }
 
