@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createServer as createHttpServer, request } from 'node:http';
-import { createServer, type AddressInfo, type Server } from 'node:net';
+import dns from 'node:dns/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import { after, test } from 'node:test';
 import { isPublicAddress, startEgressProxy } from '../src/core/egress.js';
 
@@ -63,7 +65,42 @@ test('refuses private addresses, other ports and plain HTTP', async () => {
 test('connects to what is allowed', async () => {
   const proxy = await startEgressProxy({ port: echoPort, isAllowed: () => true, upstream: '' });
   assert.deepEqual(await tunnel(proxy, `localhost:${echoPort}`), { status: 200, echoed: 'hello' });
-  assert.equal((await tunnel(proxy, 'does-not-exist.invalid:' + echoPort)).status, 403);
+  // yt-dlp takes a 502 for a network error, which is what this is.
+  assert.equal((await tunnel(proxy, `does-not-exist.invalid:${echoPort}`)).status, 502);
+});
+
+test('connects to the addresses that it checked, one after another', async (t) => {
+  let lookups = 0;
+  t.mock.method(dns, 'lookup', async () => {
+    lookups++;
+    // The second time, somewhere else: what a hostile name would do.
+    return lookups > 1 ? [{ address: '127.0.0.3' }] : [{ address: '127.0.0.2' }, { address: '127.0.0.1' }];
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const checked: string[] = [];
+  const isAllowed = (address: string) => checked.push(address) > 0;
+  const proxy = await startEgressProxy({ port: echoPort, isAllowed, upstream: '' });
+  // Nothing listens on the first one.
+  assert.equal((await tunnel(proxy, `any.example:${echoPort}`)).echoed, 'hello');
+  assert.deepEqual(checked, ['127.0.0.2', '127.0.0.1']);
+  assert.equal(lookups, 1);
+});
+
+test('survives a proxy that refuses and then cuts the connection', async () => {
+  const upstream = createHttpServer().on('connect', (_request, socket: Socket) => {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    setTimeout(() => socket.resetAndDestroy(), 20);
+  });
+  await listen(upstream);
+  const { port } = upstream.address() as AddressInfo;
+  const proxy = await startEgressProxy({ upstream: `http://127.0.0.1:${port}` });
+  assert.equal((await tunnel(proxy, '1.1.1.1:443')).status, 502);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  upstream.close();
 });
 
 test('goes through the proxy of the machine, with the same limits', async () => {

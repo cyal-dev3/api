@@ -65,6 +65,8 @@ test('the API serves the files that only it can open, and only from known hosts'
   assert.equal(relay?.chunked, true);
   assert.match(filename, /\.mp4$/);
   await assert.rejects(engine.download(watch('elsewhere')), { code: ErrorCode.DOWNLOAD_FAILED });
+  const audio = await engine.download(watch('youtubeaudio', { audioOnly: true }));
+  assert.deepEqual([audio.type, audio.relay?.chunked], ['audio', true]);
 });
 
 test('everything that yt-dlp does goes through the egress proxy', async () => {
@@ -84,6 +86,7 @@ test('classifies failures and keeps warnings out of the message', async () => {
     ['unsupported', ErrorCode.INVALID_URL],
     ['format', ErrorCode.DOWNLOAD_FAILED],
     ['misleading', ErrorCode.NETWORK_ERROR],
+    ['unreachable', ErrorCode.NETWORK_ERROR],
     ['silent', ErrorCode.DOWNLOAD_FAILED],
   ] as const) {
     await assert.rejects(engine.download(watch(scenario)), { code }, scenario);
@@ -116,7 +119,9 @@ test('only accepts and loads the main platforms', async (t) => {
 
 test('asks for a single file and stops at the first item of a list', async () => {
   await engine.download(watch('ok'));
-  assert.match(option('-f') ?? '', /^bv\[vcodec\^=avc1\].*\/b$/);
+  // For YouTube, nothing but files: its playlists would only open from here.
+  const file = String.raw`\[protocol~='\^https\?\$'\]`;
+  assert.match(option('-f') ?? '', new RegExp(`^bv\\[vcodec\\^=avc1\\]${file}.*/b${file}$`));
   assert.equal(option('-S'), undefined);
   assert.equal(option('--playlist-items'), '1:5');
   assert.equal(option('--max-downloads'), '1');
@@ -124,11 +129,13 @@ test('asks for a single file and stops at the first item of a list', async () =>
     assert.ok(lastRun().args.includes(flag), flag);
   }
   await engine.download(watch('ok', { url: 'https://x.com/a/status/1?v=ok' }));
-  assert.match(option('-f') ?? '', /^b\[/);
+  assert.match(option('-f') ?? '', /^b\[.*\/b$/);
   await engine.download(watch('ok', { quality: 'medium' }));
   assert.equal(option('-S'), 'res:720');
+  await engine.download(watch('ok', { quality: 'low' }));
+  assert.equal(option('-S'), 'res:480');
   await engine.download(watch('ok', { audioOnly: true }));
-  assert.match(option('-f') ?? '', /^ba\[ext=m4a\]/);
+  assert.match(option('-f') ?? '', /^ba\[ext=m4a\].*\]$/);
 });
 
 test('only uses the JavaScript runtime when YouTube fails without it, or with a session', async () => {

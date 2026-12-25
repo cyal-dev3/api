@@ -164,11 +164,12 @@ export class CobaltEngine implements DownloadEngine {
       }
     } else if (response.status === 'picker') {
       // Cobalt leaves out the url of the photos whose format it does not know.
-      const items = response.picker.flatMap(({ type, url, thumb }): MediaItem[] =>
-        url
-          ? [{ ...this.locate(url), type: type === 'photo' ? 'image' : 'video', thumbnail: thumb }]
-          : []
-      );
+      const items = response.picker.flatMap(({ type, url, thumb }): MediaItem[] => {
+        if (!url) return [];
+        // Clients cannot open Cobalt's own addresses.
+        const thumbnail = thumb && !this.locate(thumb).relay ? thumb : undefined;
+        return [{ ...this.locate(url), type: type === 'photo' ? 'image' : 'video', thumbnail }];
+      });
       const main = items.find(({ type }) => type === 'video') ?? items[0];
       if (main) return { ...main, filename: fallbackName(main.type), items };
     }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer, type RequestListener } from 'node:http';
+import { connect, type AddressInfo } from 'node:net';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { env } from '../src/config/env.js';
 import { DownloaderError, ErrorCode } from '../src/core/errors.js';
 import { Orchestrator } from '../src/core/orchestrator.js';
 import { buildServer } from '../src/server.js';
@@ -184,6 +185,111 @@ test('gives links to itself for what clients cannot open, and serves them', asyn
   host.closeAllConnections();
   assert.equal((await fetch(data.url)).status, 502);
   await app.close();
+});
+
+/** A server with a file that `answer` provides, and the link to it. */
+async function serverWithFile(answer: RequestListener, filename = 'v.mp4') {
+  const host = createServer(answer);
+  await new Promise<void>((resolve) => host.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(host.address() as AddressInfo).port}/`;
+  const app = serverWith(async () => ({ url, type: 'video' as const, filename, relay: {} }));
+  const address = await app.listen({ port: 0, host: '127.0.0.1' });
+  const response = await post(app, { url: URL_OK }, { host: new URL(address).host });
+  const close = async () => {
+    host.closeAllConnections();
+    host.close();
+    await app.close();
+  };
+  return { link: response.json<{ data: { url: string } }>().data.url, close };
+}
+
+test('a transfer gives its slot back however it ends', async (t) => {
+  t.after(() => (env.MAX_TRANSFERS = 20));
+  env.MAX_TRANSFERS = 1;
+  let mode = 'endless';
+  const { link, close } = await serverWithFile((_request, response) => {
+    response.writeHead(200, { 'content-type': 'video/mp4' });
+    if (mode === 'whole') return void response.end('whole');
+    response.write('x'.repeat(100_000));
+    if (mode === 'cut') setTimeout(() => response.destroy(), 20);
+  });
+  const free = async () => {
+    mode = 'whole';
+    await sleep(50);
+    assert.equal(await (await fetch(link)).text(), 'whole');
+  };
+
+  const client = new AbortController();
+  await (await fetch(link, { signal: client.signal })).body?.getReader().read();
+  assert.equal((await fetch(link)).status, 503);
+  client.abort();
+  await free();
+
+  mode = 'cut';
+  await assert.rejects(async () => (await fetch(link)).text());
+  await free();
+  await close();
+});
+
+test('requests that never got their turn give their slots back too', async (t) => {
+  t.after(() => (env.MAX_TRANSFERS = 20));
+  env.MAX_TRANSFERS = 2;
+  let endless = true;
+  const { link, close } = await serverWithFile((_request, response) => {
+    response.writeHead(200, { 'content-type': 'video/mp4' });
+    if (endless) response.write('x');
+    else response.end('whole');
+  });
+  const { hostname, port, pathname } = new URL(link);
+  const get = `GET ${pathname} HTTP/1.1\r\nHost: x\r\n\r\n`;
+  for (let i = 0; i < 2; i++) {
+    // Both on one connection, which closes while the second waits for the first.
+    const socket = connect(Number(port), hostname, () => socket.write(get + get));
+    await sleep(60);
+    socket.destroy();
+    await sleep(60);
+  }
+  endless = false;
+  assert.equal(await (await fetch(link)).text(), 'whole');
+  await close();
+});
+
+test('passes on the range that the client asks for', async () => {
+  const { link, close } = await serverWithFile(({ headers }, response) => {
+    response.writeHead(206, { 'content-range': 'bytes 2-4/10' }).end(headers.range);
+  });
+  const response = await fetch(link, { headers: { range: 'bytes=2-4' } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 2-4/10');
+  assert.equal(await response.text(), 'bytes=2-4');
+  await close();
+});
+
+test('a failure before the first byte is answered as such', async () => {
+  const { link, close } = await serverWithFile((_request, response) => {
+    response.writeHead(200, { 'content-type': 'video/mp4', 'content-length': 100 });
+    response.flushHeaders();
+    setTimeout(() => response.destroy(), 20);
+  });
+  const response = await fetch(link);
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('content-disposition'), null);
+  assert.equal(((await response.json()) as { error: { code: string } }).error.code, 'NETWORK_ERROR');
+  await close();
+});
+
+test('the links work with long names, and carry the public address', async (t) => {
+  t.after(() => (env.PUBLIC_URL = undefined));
+  env.PUBLIC_URL = 'https://api.example/base';
+  const name = `${'ñ😍'.repeat(80)}.mp4`;
+  const { link, close } = await serverWithFile((_request, response) => response.end('ok'), name);
+  assert.ok(link.startsWith('https://api.example/base/v1/file/'));
+  env.PUBLIC_URL = undefined;
+  await close();
+
+  const local = await serverWithFile((_request, response) => response.end('ok'), name);
+  assert.equal((await fetch(local.link)).status, 200);
+  await local.close();
 });
 
 test('does not wait forever for a request that never ends', () => {

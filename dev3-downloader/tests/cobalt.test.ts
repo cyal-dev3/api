@@ -90,6 +90,26 @@ test('returns every item of a carousel and prefers a video as the main one', asy
   );
 });
 
+test('its own addresses never leave as they are', async () => {
+  const tunnel = (id: number) => `http://cobalt:9000/tunnel?id=${id}&sig=x`;
+  const picker = [
+    { type: 'photo', url: tunnel(1), thumb: tunnel(2) },
+    { type: 'photo', url: tunnel(3), thumb: 'https://cdn/t' },
+    { type: 'photo', url: tunnel(4) },
+  ];
+  cobalt.answer(200, { status: 'picker', picker, audio: tunnel(5) });
+  const { items = [] } = await engine.download(request);
+  assert.deepEqual(
+    items.map(({ thumbnail }) => thumbnail),
+    [undefined, 'https://cdn/t', undefined]
+  );
+  const audio = await engine.download({ ...request, audioOnly: true });
+  for (const { url, relay } of [...items, audio]) {
+    assert.ok(url.startsWith(`${cobalt.url}/tunnel?`));
+    assert.deepEqual(relay, {});
+  }
+});
+
 test('an audio request never succeeds with a picture or a video', async () => {
   const audio = { ...request, audioOnly: true };
   cobalt.answer(200, { status: 'redirect', url: 'https://cdn/1', filename: 'a.jpg' });

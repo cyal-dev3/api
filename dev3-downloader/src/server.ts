@@ -88,7 +88,8 @@ export function buildServer(orchestrator = new Orchestrator(), apiKey = env.API_
   // No key: whoever has the link may open it, in a browser too.
   app.route({
     method: ['GET', 'HEAD'],
-    url: '/v1/file/:id/:name',
+    // The name is for whoever saves the file. Fastify limits the length of named parameters.
+    url: '/v1/file/:id/*',
     handler: createFileHandler(links, new Limiter(env.MAX_TRANSFERS, 0)),
   });
 

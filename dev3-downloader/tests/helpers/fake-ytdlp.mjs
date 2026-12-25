@@ -50,6 +50,9 @@ switch (scenario) {
       ],
     });
     break;
+  case 'youtubeaudio':
+    print({ url: 'https://r1.googlevideo.com/audio', ext: 'm4a', vcodec: 'none' });
+    break;
   case 'elsewhere':
     print({ url: undefined, requested_formats: [{ url: 'https://10.0.0.1/' }, { url: 'x:y' }] });
     break;
@@ -88,6 +91,8 @@ switch (scenario) {
       unsupported: 'ERROR: No suitable extractor found for URL https://example.com/private',
       format: 'ERROR: [youtube] x: Requested format is not available. Use --list-formats',
       misleading: 'ERROR: [youtube] private404: The read operation timed out',
+      unreachable:
+        'ERROR: [youtube] x: Unable to download API page: (caused by ProxyError(Tunnel connection failed: 502 Bad Gateway))',
       leak: 'WARNING: skipping cookie file entry: sessionid SECRET\nERROR: [x] x: odd /app/path',
     };
     fail(texts[scenario]);

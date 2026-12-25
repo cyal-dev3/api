@@ -53,8 +53,11 @@ const EXTRACTORS = 'youtube.*,instagram.*,tiktok.*,vm.tiktok,twitter.*,-twitter:
 const MEDIA_HOSTS =
   /(^|\.)(googlevideo\.com|tiktok\.com|tiktokcdn(-\w+)?\.com|tiktokv\.\w+|cdninstagram\.com|fbcdn\.net|twimg\.com)$/;
 
-const SINGLE_FILE = 'b[protocol^=http]';
-const SEPARATE_TRACKS = 'bv[vcodec^=avc1][protocol^=http]+ba[ext=m4a][protocol^=http]';
+// Not "^=http": that includes the segments of a live stream, whose address is not a file.
+const FILE = "[protocol~='^https?$']";
+const SINGLE_FILE = `b${FILE}`;
+const SEPARATE_TRACKS = `bv[vcodec^=avc1]${FILE}+ba[ext=m4a]${FILE}`;
+const AUDIO = `ba[ext=m4a]${FILE}/ba${FILE}/b${FILE}`;
 
 // The first match wins. Rate limits go first because yt-dlp words them as login problems.
 const ERROR_PATTERNS: Array<[RegExp, ErrorCode]> = [
@@ -72,7 +75,7 @@ const ERROR_PATTERNS: Array<[RegExp, ErrorCode]> = [
   ],
   [/unsupported url|no suitable extractor/i, ErrorCode.INVALID_URL],
   [
-    /timed out|failed to resolve|name resolution|connection (reset|refused|aborted)|http error 5\d\d/i,
+    /timed out|failed to resolve|name resolution|connection (reset|refused|aborted)|(http error|tunnel connection failed:) 5\d\d/i,
     ErrorCode.NETWORK_ERROR,
   ],
 ];
@@ -210,18 +213,19 @@ export class YtDlpEngine implements DownloadEngine {
     // (history, watch later, likes), which any client could then read item by item.
     if (cookiesFile) args.push('--cookies', cookiesFile, '--flat-playlist');
 
+    // YouTube's single file is 360p at most. Elsewhere, as a last resort, whatever there is, such
+    // as a playlist; YouTube's only work from here.
+    const isYouTube = detectPlatform(url) === 'youtube';
+    const formats = isYouTube
+      ? [SEPARATE_TRACKS, SINGLE_FILE]
+      : [SINGLE_FILE, SEPARATE_TRACKS, 'b'];
+
     // "res" is the smaller side, so it also works for vertical video, and it only sorts, so
     // there is always a match.
     if (request.audioOnly) {
-      args.push('-f', 'ba[ext=m4a][protocol^=http]/ba[protocol^=http]/b[protocol^=http]/ba');
-      args.push('-S', 'res:360');
+      args.push('-f', isYouTube ? AUDIO : `${AUDIO}/ba`, '-S', 'res:360');
     } else {
-      // YouTube's single file is 360p at most.
-      const formats =
-        detectPlatform(url) === 'youtube'
-          ? [SEPARATE_TRACKS, SINGLE_FILE]
-          : [SINGLE_FILE, SEPARATE_TRACKS];
-      args.push('-f', [...formats, 'b'].join('/'));
+      args.push('-f', formats.join('/'));
       if (request.quality === 'medium') args.push('-S', 'res:720');
       if (request.quality === 'low') args.push('-S', 'res:480');
     }

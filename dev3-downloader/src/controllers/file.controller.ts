@@ -1,11 +1,15 @@
+import { once } from 'node:events';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { DownloaderError, ERROR_INFO } from '../core/errors.js';
+import { DownloaderError, ERROR_INFO, ErrorCode } from '../core/errors.js';
 import type { Limiter } from '../core/limiter.js';
 import type { Links } from '../core/links.js';
 import { openRelay } from '../core/relay.js';
 import { createChildLogger } from '../utils/logger.js';
 
 const logger = createChildLogger('file-controller');
+
+/** Long, because a joined video that is paused and cut cannot be resumed. */
+const IDLE_TIMEOUT_MS = 5 * 60_000;
 
 export function createFileHandler(links: Links, transfers: Limiter) {
   return async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
@@ -27,23 +31,32 @@ export function createFileHandler(links: Links, transfers: Limiter) {
     // Enough for those who only ask whether the link works, without opening the file.
     if (request.method === 'HEAD') return reply.send();
 
+    // Or whoever stops reading would keep its slot for ever. Node closes the connection.
+    request.raw.socket.setTimeout(IDLE_TIMEOUT_MS);
+
+    // On the request, because a reply that is still waiting for its turn never closes.
     const client = new AbortController();
-    const closed = new Promise<void>((resolve) => reply.raw.once('close', resolve));
+    const closed = new Promise<void>((resolve) => request.raw.once('close', resolve));
     void closed.then(() => client.abort());
     try {
-      return await transfers.run(async () => {
+      await transfers.run(async () => {
         const { status, headers, body } = await openRelay(
           file,
           request.headers.range,
           client.signal
         );
-        body.once('error', (error) => {
+        body.on('error', (error) => {
           if (!client.signal.aborted) logger.warn({ ...meta, detail: String(error) }, 'File cut');
+        });
+        // Until there is something to send, a failure can still be answered as such.
+        await once(body, 'readable', { signal: client.signal }).catch((cause: unknown) => {
+          throw new DownloaderError(ErrorCode.NETWORK_ERROR, String(cause), { cause });
         });
         void reply.status(status).headers(headers).send(body);
         await closed; // The slot is taken until the transfer ends.
-        return reply;
       }, client.signal);
+      // Not from inside: a reply is thenable, and it never settles if the client leaves.
+      return reply;
     } catch (error) {
       if (client.signal.aborted) return reply;
       if (!(error instanceof DownloaderError)) throw error;

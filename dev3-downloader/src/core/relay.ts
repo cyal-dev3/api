@@ -45,9 +45,21 @@ export async function openRelay(
     };
   }
 
-  const response = relay.chunked
-    ? await openChunks(url, relay.headers, range, signal)
-    : await openWhole(url, relay.headers, range, signal);
+  let response: RelayResponse;
+  try {
+    const open = relay.chunked ? openChunks : openWhole;
+    response = await open(url, relay.headers, range, signal);
+  } catch (error) {
+    // Asked to go on from the end: it is how downloaders find out that they have it all.
+    const answer = error instanceof DownloaderError && error.cause;
+    if (!range || !(answer instanceof Response) || answer.status !== 416) throw error;
+    const total = answer.headers.get('content-range');
+    return {
+      status: 416,
+      headers: total ? { 'content-range': total } : {},
+      body: Readable.from([]),
+    };
+  }
   // What comes from outside is only ever announced as media, never as a page.
   if (!/^(video|audio|image)\//.test(response.headers['content-type'] ?? '')) {
     response.headers['content-type'] = MIME[type];
@@ -61,16 +73,25 @@ async function openWhole(
   range: string | undefined,
   signal: AbortSignal
 ): Promise<RelayResponse> {
-  const response = await request(url, { ...headers, ...(range && { Range: range }) }, signal);
-  const kept = ['content-type', 'content-length', 'content-range', 'accept-ranges'].flatMap(
-    (name) => {
-      const value = response.headers.get(name);
-      return value ? [[name, value] as const] : [];
-    }
-  );
+  const { simple, from, to } = parseRange(range);
+  const response = await request(url, { ...headers, ...(simple && { Range: simple }) }, signal);
+  const kept: Record<string, string> = {};
+  for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    const value = response.headers.get(name);
+    if (value) kept[name] = value;
+  }
+  // The length of a compressed answer is not that of what `fetch` gives.
+  if (response.headers.has('content-encoding')) delete kept['content-length'];
+
+  // Cobalt drops this header, and browsers do not play a partial answer without it.
+  const length = Number(kept['content-length']);
+  if (response.status === 206 && !kept['content-range'] && length) {
+    const end = Number(from) + length;
+    kept['content-range'] = `bytes ${from}-${end - 1}/${to ? '*' : end}`;
+  }
   return {
     status: response.status,
-    headers: Object.fromEntries(kept),
+    headers: kept,
     body: response.body ? Readable.fromWeb(response.body) : Readable.from([]),
   };
 }
@@ -81,8 +102,7 @@ async function openChunks(
   range: string | undefined,
   signal: AbortSignal
 ): Promise<RelayResponse> {
-  // Other forms of Range are rare, and answering with the whole file is allowed.
-  const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(range ?? '') ?? [];
+  const { from, to } = parseRange(range);
   const start = Number(from ?? 0);
   const lastWanted = to ? Number(to) : Infinity;
 
@@ -108,12 +128,14 @@ async function openChunks(
       if (response.body) {
         for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
           position += chunk.length;
+          if (position > last + 1) throw new Error('The host sent too much');
           yield chunk;
         }
       }
       if (position > last) return;
       if (position === before) throw new Error('The host sent an empty chunk');
       response = await get(position);
+      if (response.status !== 206) throw new Error('The host ignored the requested range');
     }
   }
 
@@ -127,6 +149,12 @@ async function openChunks(
     },
     body: Readable.from(read()),
   };
+}
+
+/** Other forms of Range are rare, and answering them with the whole file is allowed. */
+function parseRange(range = '') {
+  const [simple, from, to] = /^bytes=(\d+)-(\d*)$/.exec(range) ?? [];
+  return { simple, from, to };
 }
 
 /** Joins both tracks without converting them. */
@@ -143,6 +171,8 @@ async function* merge(
     ],
     { stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], signal, killSignal: 'SIGKILL' }
   );
+  // First of all: if it cannot even start, the rest of its properties are missing.
+  ffmpeg.on('error', () => {});
   const [, output, errors, videoInput, audioInput] = ffmpeg.stdio as [
     null,
     Readable,
@@ -191,7 +221,9 @@ async function request(
   }
   if (!response.ok) {
     await response.body?.cancel();
-    throw new DownloaderError(ErrorCode.NETWORK_ERROR, `The host answered ${response.status}`);
+    throw new DownloaderError(ErrorCode.NETWORK_ERROR, `The host answered ${response.status}`, {
+      cause: response,
+    });
   }
   return response;
 }

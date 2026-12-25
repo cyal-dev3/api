@@ -39,7 +39,21 @@ function answer({ url = '', headers }: IncomingMessage, response: ServerResponse
   if (!from) return void response.writeHead(200, { 'content-length': file.length }).end(file);
   const start = Number(from);
   if (query === 'breaks' && start > 0) return void response.writeHead(500).end();
+  if (query === 'forgets' && start > 0) return void response.writeHead(200).end(file);
+  if (start >= file.length) {
+    return void response.writeHead(416, { 'content-range': `bytes */${file.length}` }).end('<html>');
+  }
   const end = Math.min(to ? Number(to) : Infinity, file.length - 1);
+  if (query === 'cut') {
+    response.writeHead(206, { 'content-range': `bytes ${start}-${end}/${file.length}` });
+    response.write(file.subarray(start, end / 2));
+    return void setTimeout(() => response.destroy(), 100);
+  }
+  if (query === 'bare') {
+    return void response
+      .writeHead(206, { 'content-length': end - start + 1 })
+      .end(file.subarray(start, end + 1));
+  }
   return void response
     .writeHead(206, {
       'content-type': query === 'html' ? 'text/html' : 'video/mp4',
@@ -93,10 +107,31 @@ test('serves any part of a chunked file', async () => {
 });
 
 test('a host that fails half way breaks the transfer instead of ending it', async () => {
-  const relay = { chunked: true };
-  const file = { url: `${base}/big?breaks`, type: 'video' as const, relay };
-  const { body } = await openRelay(file, undefined, signal());
-  await assert.rejects(read(body));
+  for (const how of ['breaks', 'forgets', 'cut']) {
+    const relay = { chunked: true };
+    const file = { url: `${base}/big?${how}`, type: 'video' as const, relay };
+    const { body } = await openRelay(file, undefined, signal());
+    await assert.rejects(read(body), how);
+  }
+});
+
+test('tells whoever asks to go on from the end that there is nothing left', async () => {
+  for (const relay of [{}, { chunked: true }]) {
+    const file = { url: `${base}/small`, type: 'video' as const, relay };
+    const { status, headers, body } = await openRelay(file, 'bytes=10-', signal());
+    assert.equal(status, 416);
+    assert.equal(headers['content-range'], 'bytes */10');
+    assert.equal((await read(body)).length, 0);
+  }
+});
+
+test('completes the partial answers of Cobalt, which browsers would not play', async () => {
+  const file = { url: `${base}/small?bare`, type: 'video' as const, relay: {} };
+  const range = async (value: string) => (await openRelay(file, value, signal())).headers;
+  assert.equal((await range('bytes=0-'))['content-range'], 'bytes 0-9/10');
+  assert.equal((await range('bytes=4-'))['content-range'], 'bytes 4-9/10');
+  assert.equal((await range('bytes=2-4'))['content-range'], 'bytes 2-4/*');
+  assert.equal((await openRelay(file, 'bytes=-5', signal())).status, 200);
 });
 
 test('a refusal is an error, and a page is never announced as such', async () => {
@@ -129,7 +164,11 @@ test('joins the video and the audio of a post', async () => {
   const streams = execFileSync('ffprobe', [...probe, join(dir, 'joined.mp4')]);
   assert.deepEqual(String(streams).trim().split(/\s+/).sort(), ['audio', 'video']);
 
-  // Not a video: the client must notice.
+  // The host leaves half way: the client must notice.
+  const cut = { ...file, url: `${file.url}?cut` };
+  await assert.rejects(read((await openRelay(cut, undefined, signal())).body));
+
+  // Not a video.
   const broken = { ...file, url: `${base}/small` };
   await assert.rejects(read((await openRelay(broken, undefined, signal())).body));
 });

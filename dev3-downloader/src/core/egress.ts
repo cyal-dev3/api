@@ -69,15 +69,15 @@ export function startEgressProxy({
     }
     resolveAll(host)
       .then((addresses) => {
-        // Behind another proxy, names may only resolve on its side.
-        if (!addresses.every(isAllowed) || (!addresses.length && !upstream)) {
+        if (!addresses.every(isAllowed)) {
           refuse('403 Forbidden');
           return undefined;
         }
-        // To the address that was checked, not to the name: it could lead elsewhere by now.
+        // Behind another proxy, names may only resolve on its side. Without one, connect to the
+        // addresses that were checked, not to the name: it could lead elsewhere by now.
         return upstream
           ? connectThrough(upstream, `${isIPv6(host) ? `[${host}]` : host}:${port}`)
-          : connectTo(addresses[0], port);
+          : connectToAny(addresses, port);
       })
       .then((remote) => remote && accept(remote))
       .catch(() => refuse('502 Bad Gateway'));
@@ -98,9 +98,22 @@ async function resolveAll(host: string): Promise<string[]> {
   return addresses.map(({ address }) => address);
 }
 
+async function connectToAny(addresses: string[], port: number): Promise<Socket> {
+  let failure = new Error('No addresses');
+  for (const address of addresses) {
+    try {
+      return await connectTo(address, port);
+    } catch (error) {
+      failure = error as Error;
+    }
+  }
+  throw failure;
+}
+
 function connectTo(host: string, port: number): Promise<Socket> {
   return new Promise((resolve, reject) => {
-    const socket = connect({ host, port, timeout: 15_000 });
+    // Short, to try several before yt-dlp gives up at 15 seconds.
+    const socket = connect({ host, port, timeout: 3000 });
     socket.once('connect', () => resolve(socket.setTimeout(0)));
     socket.once('timeout', () => socket.destroy(new Error('Timed out')));
     socket.once('error', reject);
@@ -114,12 +127,17 @@ function connectThrough(proxy: string, path: string): Promise<Socket> {
     'Proxy-Authorization': `Basic ${Buffer.from(credentials).toString('base64')}`,
   };
   return new Promise((resolve, reject) => {
-    httpRequest({ host, port: port || 80, method: 'CONNECT', path, headers: headers || {} })
-      .once('connect', ({ statusCode }, socket) => {
-        if (statusCode === 200) resolve(socket);
-        else reject(new Error(`The proxy answered ${statusCode}`));
-      })
-      .once('error', reject)
-      .end();
+    const request = httpRequest({
+      ...{ host, port: port || 80, method: 'CONNECT', path },
+      ...{ headers: headers || {}, timeout: 15_000 },
+    });
+    request.once('connect', ({ statusCode }, socket) => {
+      if (statusCode === 200) return resolve(socket);
+      socket.destroy();
+      return reject(new Error(`The proxy answered ${statusCode}`));
+    });
+    request.once('timeout', () => request.destroy(new Error('Timed out')));
+    request.once('error', reject);
+    request.end();
   });
 }

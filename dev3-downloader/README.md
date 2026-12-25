@@ -59,7 +59,7 @@ Si hay `API_KEY`, cada petición tiene que llevar la cabecera `Authorization: Be
 
 ### `GET /v1/file/…`
 
-Los enlaces de esta API. No piden clave: su identificador no se puede adivinar, así que quien tiene el enlace puede abrirlo, también en un navegador. Duran 10 minutos (`LINK_LIFESPAN`) y se pierden si la API se reinicia. Admiten `Range`, salvo los vídeos que se unen al vuelo, que tampoco anuncian su tamaño.
+Los enlaces de esta API. No piden clave: su identificador no se puede adivinar, así que quien tiene el enlace puede abrirlo, también en un navegador. Duran 10 minutos (`LINK_LIFESPAN`) y se pierden si la API se reinicia. Admiten `Range`, salvo los vídeos que se unen al vuelo y lo que Cobalt convierte (MP3, por ejemplo), que tampoco anuncian su tamaño.
 
 ### Errores
 
