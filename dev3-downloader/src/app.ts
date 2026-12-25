@@ -1,7 +1,12 @@
+import { setDefaultResultOrder } from 'node:dns';
 import { env } from './config/env.js';
 import { Orchestrator } from './core/orchestrator.js';
 import { buildServer } from './server.js';
 import { logger } from './utils/logger.js';
+
+// YouTube only gives a file to the address that asked for it. With both IPv4 and IPv6, asking
+// and downloading could go out through different ones.
+setDefaultResultOrder('ipv4first');
 
 const orchestrator = new Orchestrator();
 const app = buildServer(orchestrator);
